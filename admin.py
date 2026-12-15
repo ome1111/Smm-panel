@@ -25,7 +25,7 @@ def get_admin_session(uid):
     try:
         data = redis_client.get(f"session_{uid}")
         return json.loads(data) if data else {}
-    except:
+    except Exception:
         return {}
 
 def update_admin_session(uid, updates):
@@ -33,12 +33,12 @@ def update_admin_session(uid, updates):
         session = get_admin_session(uid)
         session.update(updates)
         redis_client.setex(f"session_{uid}", 3600, json.dumps(session))
-    except:
+    except Exception:
         pass
 
 def clear_admin_session(uid):
     try: redis_client.delete(f"session_{uid}")
-    except: pass
+    except Exception: pass
 
 # ==========================================
 # 6. GOD MODE ADMIN COMMANDS
@@ -305,7 +305,7 @@ def process_admin_inputs(message):
             amt = float(text)
             update_admin_session(uid, {"step": "adm_voucher_limit", "temp_v_amt": amt})
             bot.send_message(uid, f"💰 **Amount:** `${amt}`\n\n🔢 **Enter usage limit:**\n_(How many users can claim this? e.g., 10)_", parse_mode="Markdown")
-        except:
+        except Exception:
             bot.send_message(uid, "❌ Invalid Amount. Send numbers only.")
 
     elif step == "adm_voucher_limit":
@@ -319,7 +319,7 @@ def process_admin_inputs(message):
             
             vouchers_col.insert_one({"code": code, "amount": amt, "limit": limit, "used_by": []})
             bot.send_message(uid, f"✅ **VOUCHER CREATED!**\n━━━━━━━━━━━━━━━━━━━━\n🎟️ Code: `{code}`\n💰 Value: `${amt}`\n👥 Limit: `{limit}` users\n━━━━━━━━━━━━━━━━━━━━\n_Users can claim this from the Voucher menu._", parse_mode="Markdown")
-        except:
+        except Exception:
             bot.send_message(uid, "❌ Invalid Limit. Send numbers only.")
 
     elif step == "adm_user_ctrl":
@@ -338,7 +338,7 @@ def process_admin_inputs(message):
             
             is_shadow = "Yes 👻" if tu.get('shadow_banned') else "No 🟢"
             bot.send_message(uid, f"👤 **USER CONTROL**\n🆔 `{target}`\n📛 Name: {escape_md(tu.get('name'))}\n💰 Bal: `${tu.get('balance', 0):.3f}`\n\n🛑 **Shadow Banned:** {is_shadow}\n\nSelect action:", reply_markup=markup, parse_mode="Markdown")
-        except:
+        except Exception:
             bot.send_message(uid, "❌ Invalid User ID.")
 
     elif step == "adm_track_ord":
@@ -367,7 +367,7 @@ def process_admin_inputs(message):
             users_col.delete_one({"_id": target})
             clear_cached_user(target)
             bot.send_message(uid, f"✅ **SUCCESS!**\nUser `{target}` has been completely deleted from the database.", parse_mode="Markdown")
-        except:
+        except Exception:
             bot.send_message(uid, "❌ Invalid User ID.")
 
 # ==========================================
@@ -387,8 +387,8 @@ def add_balance(message):
         
         bot.send_message(message.chat.id, f"✅ **SUCCESS!**\nAdded `${amt}` to user `{uid}`.", parse_mode="Markdown")
         try: bot.send_message(uid, f"💰 **WALLET UPDATE!**\nAdmin has added `${amt}` to your balance.", parse_mode="Markdown")
-        except: pass
-    except:
+        except Exception: pass
+    except Exception:
         bot.send_message(message.chat.id, "❌ **Usage:** `/addbal <user_id> <amount>`\n_Example: /addbal 123456789 5.5_", parse_mode="Markdown")
 
 @bot.message_handler(commands=['rembal'])
@@ -405,6 +405,6 @@ def rem_balance(message):
         
         bot.send_message(message.chat.id, f"✅ **SUCCESS!**\nRemoved `${amt}` from user `{uid}`.", parse_mode="Markdown")
         try: bot.send_message(uid, f"📉 **WALLET UPDATE!**\nAdmin has removed `${amt}` from your balance.", parse_mode="Markdown")
-        except: pass
-    except:
+        except Exception: pass
+    except Exception:
         bot.send_message(message.chat.id, "❌ **Usage:** `/rembal <user_id> <amount>`\n_Example: /rembal 123456789 5.5_", parse_mode="Markdown")

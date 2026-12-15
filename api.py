@@ -1,3 +1,4 @@
+import os
 import requests
 import logging
 from config import API_URL, API_KEY
@@ -5,6 +6,18 @@ from loader import config_col, orders_col
 
 # 🔥 Global Session for faster API calls (Reuses TCP connections)
 session = requests.Session()
+
+
+def _provider2():
+    url, key = os.environ.get('PROVIDER2_URL', ''), os.environ.get('PROVIDER2_KEY', '')
+    return (url, key) if url and key else (None, None)
+
+def _p2_call(action, order_id):
+    url, key = _provider2()
+    if not url:
+        return {"error": "Provider2 not configured"}
+    r = session.post(url, data={'key': key, 'action': action, 'order': order_id}, timeout=10)
+    return r.json()
 
 def get_api_settings():
     s = config_col.find_one({"_id": "settings"})
@@ -34,7 +47,7 @@ def get_live_exchange_rates():
         data = r.json()
         rates = data.get('rates', {})
         return {"BDT": rates.get("BDT", 120), "INR": rates.get("INR", 83), "USD": 1}
-    except:
+    except Exception:
         return {"BDT": 120, "INR": 83, "USD": 1}
 
 def place_order(service, link=None, quantity=None, username=None, min=None, max=None, posts=None, delay=None, runs=None, interval=None):
@@ -72,6 +85,21 @@ def place_order(service, link=None, quantity=None, username=None, min=None, max=
             logging.error(f"Ext API Order Error: {e}")
             return {"error": "External API Timeout"}
 
+    if str_sid.startswith("p2_"):
+        url, key = _provider2()
+        if not url:
+            return {"error": "Provider2 not configured"}
+        try:
+            payload = {'key': key, 'action': 'add', 'service': str_sid[3:]}
+            for k, v in [('link',link),('quantity',quantity),('username',username),
+                         ('min',min),('max',max),('posts',posts),('delay',delay),
+                         ('runs',runs),('interval',interval)]:
+                if v: payload[k] = v
+            return session.post(url, data=payload, timeout=10).json()
+        except Exception as e:
+            logging.error(f"Provider2 Order Error: {e}")
+            return {"error": "Provider2 Timeout"}
+
     # 🚀 MAIN PANEL ROUTING
     try:
         payload = {'key': API_KEY, 'action': 'add', 'service': service}
@@ -96,7 +124,8 @@ def check_order_status(order_id):
         search_query = int(order_id) if str(order_id).isdigit() else order_id
         order = orders_col.find_one({"oid": search_query})
         sid = str(order.get("sid", "")) if order else ""
-        
+        if sid.startswith("p2_"):
+            return _p2_call('status', order_id)
         if sid.startswith("ext_"):
             parts = sid.split("_")
             ext_idx = int(parts[1])
@@ -123,7 +152,8 @@ def send_refill(order_id):
         search_query = int(order_id) if str(order_id).isdigit() else order_id
         order = orders_col.find_one({"oid": search_query})
         sid = str(order.get("sid", "")) if order else ""
-        
+        if sid.startswith("p2_"):
+            return _p2_call('refill', order_id)
         if sid.startswith("ext_"):
             parts = sid.split("_")
             ext_idx = int(parts[1])
@@ -141,6 +171,44 @@ def send_refill(order_id):
 
         payload = {'key': API_KEY, 'action': 'refill', 'order': order_id}
         r = session.post(API_URL, data=payload, timeout=10)
+        return r.json()
+    except Exception as e:
+        return {"error": str(e)}
+
+def get_provider_balance(url=None, key=None):
+    """Provider balance in USD, or None if not configured / unreachable."""
+    url = url or API_URL
+    key = key or API_KEY
+    if not url or not key or key == 'YOUR_API_KEY':
+        return None
+    try:
+        r = session.post(url, data={'key': key, 'action': 'balance'}, timeout=10)
+        data = r.json()
+        return float(data['balance']) if 'balance' in data else None
+    except Exception as e:
+        logging.error(f"Provider balance error: {e}")
+        return None
+
+def cancel_order(order_id):
+    """Ask provider to cancel. Refund happens via order-status sync on 'canceled'."""
+    try:
+        search_query = int(order_id) if str(order_id).isdigit() else order_id
+        order = orders_col.find_one({"oid": search_query})
+        sid = str(order.get("sid", "")) if order else ""
+        if sid.startswith("p2_"):
+            return _p2_call('cancel', order_id)
+        if sid.startswith("ext_"):
+            parts = sid.split("_")
+            ext_idx = int(parts[1])
+            ext_apis = get_api_settings().get("external_apis", [])
+            if ext_idx < len(ext_apis):
+                ext = ext_apis[ext_idx]
+                r = session.post(ext.get("url"),
+                                 data={'key': ext.get("key"), 'action': 'cancel',
+                                       'order': order_id}, timeout=10)
+                return r.json()
+        r = session.post(API_URL, data={'key': API_KEY, 'action': 'cancel',
+                                        'order': order_id}, timeout=10)
         return r.json()
     except Exception as e:
         return {"error": str(e)}

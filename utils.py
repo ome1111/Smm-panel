@@ -89,7 +89,7 @@ def get_settings():
             local_settings_cache = json.loads(cached)
             last_settings_update = now
             return local_settings_cache
-    except:
+    except Exception:
         pass
         
     # 3. Check Database
@@ -115,7 +115,7 @@ def get_settings():
     local_settings_cache = s
     last_settings_update = now
     try: redis_client.setex("settings_cache", 60, json.dumps(s)) 
-    except: pass
+    except Exception: pass
     return s
 
 def update_settings_cache(key, value):
@@ -125,25 +125,25 @@ def update_settings_cache(key, value):
     local_settings_cache = s # Update local memory instantly
     last_settings_update = time.time() # 🔥 FIX: Update the timestamp
     try: redis_client.setex("settings_cache", 60, json.dumps(s))
-    except: pass
+    except Exception: pass
 
 def get_cached_user(uid):
     try:
         cached = redis_client.get(f"user_cache_{uid}")
         if cached:
             return json.loads(cached, object_hook=json_util.object_hook)
-    except:
+    except Exception:
         pass
     
     user = users_col.find_one({"_id": uid})
     if user:
         try: redis_client.setex(f"user_cache_{uid}", 300, json.dumps(user, default=json_util.default)) 
-        except: pass
+        except Exception: pass
     return user
 
 def clear_cached_user(uid):
     try: redis_client.delete(f"user_cache_{uid}")
-    except: pass
+    except Exception: pass
 
 def check_spam(uid):
     if str(uid) == str(ADMIN_ID): return False 
@@ -155,9 +155,9 @@ def check_spam(uid):
         if reqs > 5:
             redis_client.setex(f"blocked_{uid}", 300, "1") 
             try: bot.send_message(uid, "🛡 **ANTI-SPAM ACTIVATED!**\nYou are clicking too fast. Please wait 5 minutes.", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
             return True
-    except:
+    except Exception:
         pass
     return False
 
@@ -179,7 +179,7 @@ def auto_sync_services_cron():
             if not redis_client.set("lock_sync_services_running", "locked", nx=True, ex=43200):
                 time.sleep(60)
                 continue
-        except:
+        except Exception:
             time.sleep(60)
             continue
             
@@ -213,8 +213,18 @@ def auto_sync_services_cron():
                         except Exception as inner_e:
                             logging.error(f"External API {i} Sync Error: {inner_e}")
 
+                # announce genuinely new services (skip first-ever sync)
+                try:
+                    _old = config_col.find_one({"_id": "api_cache"}) or {}
+                    _old_ids = {str(x.get('service')) for x in _old.get('data', [])}
+                    if _old_ids:
+                        _new = [x.get('name') for x in combined_res
+                                if str(x.get('service')) not in _old_ids]
+                        if _new:
+                            __import__('features').announce_new_services(_new)
+                except Exception: pass
                 try: redis_client.setex("services_cache", 43200, json.dumps(combined_res))
-                except: pass
+                except Exception: pass
                 config_col.update_one({"_id": "api_cache"}, {"$set": {"data": combined_res, "time": time.time()}}, upsert=True)
                 logging.info(f"✅ Successfully synced {len(combined_res)} services (Hybrid Mode).")
                 
@@ -223,13 +233,13 @@ def auto_sync_services_cron():
             else:
                 logging.warning("⚠️ Main API returned empty data. Retrying in 5 minutes...")
                 try: redis_client.delete("lock_sync_services_running")
-                except: pass
+                except Exception: pass
         except Exception as e: 
             logging.error(f"❌ Service Sync Failed: {e}")
             try: logs_col.insert_one({"error": str(traceback.format_exc()), "source": "Service Sync", "date": datetime.now()})
-            except: pass
+            except Exception: pass
             try: redis_client.delete("lock_sync_services_running")
-            except: pass
+            except Exception: pass
             
         time.sleep(300)
 
@@ -241,7 +251,7 @@ def exchange_rate_sync_cron():
             if not redis_client.set("lock_exchange_running", "locked", nx=True, ex=43200):
                 time.sleep(60)
                 continue
-        except:
+        except Exception:
             time.sleep(60)
             continue
             
@@ -249,20 +259,20 @@ def exchange_rate_sync_cron():
             rates = api.get_live_exchange_rates()
             if rates:
                 try: redis_client.set("currency_rates", json.dumps(rates))
-                except: pass
+                except Exception: pass
                 logging.info(f"✅ Live Exchange Rates Synced: {rates}")
                 
                 time.sleep(43200)
                 continue
             else:
                 try: redis_client.delete("lock_exchange_running")
-                except: pass
+                except Exception: pass
         except Exception as e: 
             logging.error(f"❌ Exchange Rate Sync Failed: {e}")
             try: logs_col.insert_one({"error": str(traceback.format_exc()), "source": "Exchange Rate Sync", "date": datetime.now()})
-            except: pass
+            except Exception: pass
             try: redis_client.delete("lock_exchange_running")
-            except: pass
+            except Exception: pass
             
         time.sleep(300)
 
@@ -274,7 +284,7 @@ def drip_campaign_cron():
             if not redis_client.set("lock_drip", "locked", nx=True, ex=43000):
                 time.sleep(60)
                 continue
-        except:
+        except Exception:
             time.sleep(60)
             continue
             
@@ -292,17 +302,17 @@ def drip_campaign_cron():
                     
                     if days >= 3 and not u.get("drip_3"):
                         try: bot.send_message(uid, "🎁 **Hey! It's been 3 Days!**\nHope you're enjoying our lightning-fast services. Deposit today to boost your socials!", parse_mode="Markdown")
-                        except: pass
+                        except Exception: pass
                         users_col.update_one({"_id": uid}, {"$set": {"drip_3": True}})
                         clear_cached_user(uid)
                     elif days >= 7 and not u.get("drip_7"):
                         try: bot.send_message(uid, "🔥 **1 Week Anniversary!**\nYou've been with us for 7 days. Check out our Flash Sales and keep growing!", parse_mode="Markdown")
-                        except: pass
+                        except Exception: pass
                         users_col.update_one({"_id": uid}, {"$set": {"drip_7": True}})
                         clear_cached_user(uid)
                     elif days >= 15 and not u.get("drip_15"):
                         try: bot.send_message(uid, "💎 **VIP Reminder!**\nAs a loyal user, we invite you to check our Best Choice services today!", parse_mode="Markdown")
-                        except: pass
+                        except Exception: pass
                         users_col.update_one({"_id": uid}, {"$set": {"drip_15": True}})
                         clear_cached_user(uid)
                 except Exception as e: 
@@ -310,7 +320,7 @@ def drip_campaign_cron():
         except Exception as e: 
             logging.error(f"Drip Campaign Outer Error: {e}")
             try: logs_col.insert_one({"error": str(traceback.format_exc()), "source": "Drip Campaign", "date": datetime.now()})
-            except: pass
+            except Exception: pass
         time.sleep(43200)
 
 threading.Thread(target=drip_campaign_cron, daemon=True).start()
@@ -322,7 +332,7 @@ def auto_sync_orders_cron():
             if not redis_client.set("lock_orders_sync", "locked", nx=True, ex=590):
                 time.sleep(60)
                 continue
-        except:
+        except Exception:
             time.sleep(60)
             continue
             
@@ -334,7 +344,7 @@ def auto_sync_orders_cron():
                     if o.get("is_shadow"): continue
                     
                     try: res = api.check_order_status(o['oid'])
-                    except: continue
+                    except Exception: continue
                     
                     if res and 'status' in res:
                         new_status = res['status'].lower()
@@ -362,7 +372,7 @@ def auto_sync_orders_cron():
                                 safe_link = escape_md(str(o.get('link', 'N/A'))[:25])
                                 msg = f"🔔 **ORDER UPDATE!**\n━━━━━━━━━━━━━━━━━━━━\n🆔 Order ID: `{o['oid']}`\n🔗 Link: {safe_link}...\n📦 Status: {st_emoji} **{new_status.upper()}**"
                                 bot.send_message(o['uid'], msg, parse_mode="Markdown")
-                            except: pass
+                            except Exception: pass
                             
                             u = get_cached_user(o['uid'])
                             curr = u.get("currency", "BDT") if u else "BDT"
@@ -373,7 +383,7 @@ def auto_sync_orders_cron():
                                 users_col.update_one({"_id": o['uid']}, {"$inc": {"balance": o['cost'], "spent": -o['cost']}})
                                 clear_cached_user(o['uid'])
                                 try: bot.send_message(o['uid'], f"💰 **ORDER CANCELLED!**\nOrder `{o['oid']}` failed. `{cost_str}` has been refunded.", parse_mode="Markdown")
-                                except: pass
+                                except Exception: pass
                                 
                             # পার্শিয়াল রিফান্ড (কতটুকু বাকি তার উপর ভিত্তি করে)
                             elif new_status == "partial" and old_status != "partial":
@@ -384,14 +394,14 @@ def auto_sync_orders_cron():
                                     users_col.update_one({"_id": o['uid']}, {"$inc": {"balance": refund_amount, "spent": -refund_amount}})
                                     clear_cached_user(o['uid'])
                                     try: bot.send_message(o['uid'], f"⚠️ **PARTIAL REFUND!**\nOrder `{o['oid']}` was partially completed. `{refund_str}` refunded for {int(remains)} remaining quantity.", parse_mode="Markdown")
-                                    except: pass
+                                    except Exception: pass
 
                 except Exception as e:
                     logging.error(f"Orders Sync Inner Error: {e}")
         except Exception as e: 
             logging.error(f"Orders Sync Outer Error: {e}")
             try: logs_col.insert_one({"error": str(traceback.format_exc()), "source": "Order Sync", "date": datetime.now()})
-            except: pass
+            except Exception: pass
             
         # 🔥 Sleep for 10 minutes (Huge Optimization)
         time.sleep(600)
@@ -433,13 +443,13 @@ def get_cached_services():
         cached = redis_client.get("services_cache")
         if cached: 
             return json.loads(cached)
-    except: pass
+    except Exception: pass
     
     cache = config_col.find_one({"_id": "api_cache"})
     data = cache.get('data', []) if cache else []
     if data:
         try: redis_client.setex("services_cache", 43200, json.dumps(data))
-        except: pass
+        except Exception: pass
     return data
 
 def calculate_price(base_rate, user_spent, user_custom_discount=0.0):
@@ -457,9 +467,17 @@ def calculate_price(base_rate, user_spent, user_custom_discount=0.0):
                 if t_min <= base <= t_max:
                     profit = t_margin
                     break
-            except: pass
+            except Exception: pass
 
     fs = float(s.get('flash_sale_discount', 0.0)) if s.get('flash_sale_active', False) else 0.0
+    if fs:  # optional flash-sale window: settings flash_sale_start/end (ISO datetime)
+        try:
+            from datetime import datetime as _dt
+            _now = _dt.now()
+            _st, _en = s.get('flash_sale_start'), s.get('flash_sale_end')
+            if _st and _now < _dt.fromisoformat(str(_st)): fs = 0.0
+            if _en and _now > _dt.fromisoformat(str(_en)): fs = 0.0
+        except Exception: pass
     _, tier_discount = get_user_tier(user_spent)
     total_disc = float(tier_discount) + fs + float(user_custom_discount)
     
@@ -501,7 +519,7 @@ def clean_service_name(raw_name):
         n = " ".join(n.split()).strip()
         
         return f"{n[:45]} {emojis}".strip() if n else f"Premium Service {emojis}"
-    except: return str(raw_name)[:50]
+    except Exception: return str(raw_name)[:50]
 
 def identify_platform(cat_name):
     if not cat_name: return "🌐 Other Services"
@@ -539,7 +557,7 @@ def generate_progress_bar(remains, quantity):
         filled = int(percent / 10)
         bar = "█" * filled + "░" * (10 - filled)
         return f"[{bar}] {percent}%", delivered
-    except:
+    except Exception:
         return "[░░░░░░░░░░] 0%", 0
 
 def get_user_tier(spent):
@@ -564,7 +582,7 @@ def check_sub(chat_id):
         try:
             member = bot.get_chat_member(ch, chat_id)
             if member.status in ['left', 'kicked']: return False
-        except: return False
+        except Exception: return False
     return True
 
 # ==========================================
@@ -583,7 +601,7 @@ def create_cryptomus_payment(amount, order_id, merchant, api_key):
     
     headers = {'merchant': merchant, 'sign': sign, 'Content-Type': 'application/json'}
     try:
-        r = requests.post(url, data=json_payload, headers=headers)
+        r = requests.post(url, data=json_payload, headers=headers, timeout=15)
         res = r.json()
         if res.get('state') == 0: 
             return res['result']['url']
@@ -608,7 +626,7 @@ def create_coinpayments_payment(amount, custom_uid, pub_key, priv_key):
     sign = hmac.new(priv_key.encode('utf-8'), encoded.encode('utf-8'), hashlib.sha512).hexdigest()
     headers = {'HMAC': sign}
     try:
-        r = requests.post(url, data=params, headers=headers)
+        r = requests.post(url, data=params, headers=headers, timeout=15)
         res = r.json()
         if res.get('error') == 'ok': 
             return res['result']['checkout_url']
@@ -631,7 +649,7 @@ def create_nowpayments_payment(amount, order_id, api_key, ipn_url):
         "cancel_url": "https://t.me/nexusbot"
     }
     try:
-        r = requests.post(url, json=payload, headers=headers)
+        r = requests.post(url, json=payload, headers=headers, timeout=15)
         if r.status_code == 200:
             return r.json().get("invoice_url")
     except Exception as e:
@@ -694,7 +712,8 @@ def custom_drip_feed_cron():
             qty = task["qty_per_run"]
             
             # মেইন প্যানেলে সিঙ্গেল অর্ডার প্লেস করা
-            res = api.place_order(sid, link=link, quantity=qty)
+            res, _provider, _routed_sid = __import__('features').place_order_routed(
+                sid, link=link, quantity=qty)
             
             if res and 'order' in res:
                 # মেইন orders কালেকশনে সেভ করা (যাতে ইউজার তার অর্ডারে দেখতে পারে)

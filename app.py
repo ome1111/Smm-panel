@@ -14,6 +14,7 @@ import traceback
 import logging
 from io import StringIO
 from datetime import datetime
+_login_attempts = {}
 from flask import Flask, request, render_template, redirect, url_for, session, jsonify, Response
 import telebot
 from bson.objectid import ObjectId
@@ -25,14 +26,16 @@ from config import BOT_TOKEN, ADMIN_ID, ADMIN_PASSWORD, SECRET_KEY
 
 # Import modular handlers
 import utils
+import features
 import admin
 import main_router
 
 app = Flask(__name__)
 # 🔥 FIX: Aligned SECRET_KEY with config.py to prevent session decoding mismatches
-app.secret_key = os.environ.get('SECRET_KEY', 'super_secret_key_123')
+app.secret_key = SECRET_KEY
 
 # 🔥 ADMIN PANEL SECURITY (Cookie Theft Protection)
+features.register_routes(app)
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 # app.config['SESSION_COOKIE_SECURE'] = True  # (Render-এ HTTPS থাকলে এটি Enable করতে পারেন)
@@ -59,6 +62,8 @@ def webhook():
 
 @app.route('/set_webhook')
 def manual_set_webhook():
+    if not session.get('admin'):
+        return 'Unauthorized', 401
     bot.remove_webhook()
     time.sleep(1)
     RENDER_URL = os.environ.get('RENDER_EXTERNAL_URL', 'https://smm-panel-g8ab.onrender.com')
@@ -194,7 +199,7 @@ def index():
     if 'admin' not in session: return redirect(url_for('login'))
     
     try: page = int(request.args.get('page', 1))
-    except: page = 1
+    except Exception: page = 1
     per_page = 50
     
     # 🔥 FIX: Backend Search Logic Added
@@ -244,10 +249,15 @@ def login():
             return render_template('login.html', error="Too many failed attempts! Try again in 5 minutes.")
             
         if request.form.get('password') == ADMIN_PASSWORD:
-            session['admin'] = True
             redis_client.delete(f"login_fails_{ip}")
+            if features.ADMIN_2FA and features.send_admin_otp():
+                session['admin_pending'] = True
+                return redirect(url_for('login_otp'))
+            session['admin'] = True
+            features.log_admin_login(ip, True)
             return redirect(url_for('index'))
             
+        features.log_admin_login(ip, False)
         fails = redis_client.incr(f"login_fails_{ip}")
         redis_client.expire(f"login_fails_{ip}", 300)
         
@@ -311,7 +321,9 @@ def save_settings():
     
     # 🟢 FIX 1: Fetch existing settings first to prevent overwriting hidden/telegram-configured data
     current_settings = config_col.find_one({"_id": "settings"}) or {}
-    
+    _old_flash = (bool(current_settings.get('flash_sale_active')),
+                  float(current_settings.get('flash_sale_discount', 0) or 0))
+
     # Update with new values from the form
     current_settings.update({
         "profit_margin": float(request.form.get('profit_margin', 20.0)),
@@ -402,6 +414,10 @@ def save_settings():
 
     # Database Update
     config_col.update_one({"_id": "settings"}, {"$set": current_settings}, upsert=True)
+    _new_flash = (bool(current_settings.get('flash_sale_active')),
+                  float(current_settings.get('flash_sale_discount', 0) or 0))
+    if _new_flash[0] and _new_flash[1] > 0 and _new_flash != _old_flash:
+        features.announce_flash_sale(_new_flash[1])
     utils.local_settings_cache = current_settings
     utils.last_settings_update = time.time()
     
@@ -409,7 +425,7 @@ def save_settings():
         redis_client.setex("settings_cache", 60, json.dumps(current_settings))
         # Clear services cache so external APIs are fetched on the next order request
         redis_client.delete("services_cache")
-    except: pass
+    except Exception: pass
     
     return redirect(url_for('index'))
 
@@ -472,7 +488,7 @@ def smart_cleanup():
     try:
         report = f"🧹 **SMART CLEANUP COMPLETE**\n━━━━━━━━━━━━━━━━━━━━\n🗑️ Closed Tickets Deleted: `{t_del}`\n🗑️ Failed/Canceled Orders: `{o_del}`\n🗑️ Used Vouchers Removed: `{v_del}`\n\n✅ Database is now fresh, fast & optimized!"
         bot.send_message(ADMIN_ID, report, parse_mode="Markdown")
-    except: pass
+    except Exception: pass
     
     return redirect(url_for('index'))
 
@@ -520,7 +536,7 @@ def distribute_rewards():
             users_col.update_one({"_id": u["_id"]}, {"$inc": {"balance": rewards[i]}})
             utils.clear_cached_user(u["_id"]) 
             try: bot.send_message(u["_id"], f"🎉 **CONGRATULATIONS!**\nYou ranked #{i+1} Top Spender! Reward `${rewards[i]}` added.", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
         
     top_refs = list(users_col.find({"ref_earnings": {"$gt": 0}}).sort("ref_earnings", -1).limit(3))
     for i, u in enumerate(top_refs):
@@ -528,7 +544,7 @@ def distribute_rewards():
             users_col.update_one({"_id": u["_id"]}, {"$inc": {"balance": rewards[i]}})
             utils.clear_cached_user(u["_id"])
             try: bot.send_message(u["_id"], f"🎉 **CONGRATULATIONS!**\nYou ranked #{i+1} Top Affiliate! Reward `${rewards[i]}` added.", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
         
     return redirect(url_for('index'))
 
@@ -550,15 +566,15 @@ def approve_dep(uid, amt, tid):
             users_col.update_one({"_id": u["ref_by"]}, {"$inc": {"balance": comm, "ref_earnings": comm}})
             utils.clear_cached_user(u["ref_by"])
             try: bot.send_message(u["ref_by"], f"💸 **COMMISSION EARNED!**\nYour referral made a deposit. You earned `${comm:.3f}`!", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
     try: bot.send_message(uid, f"✅ **DEPOSIT APPROVED!**\nAmount: `${float(amt):.2f}` added to your wallet.\nTrxID: `{tid}`", parse_mode="Markdown")
-    except: pass
+    except Exception: pass
     return "✅ Deposit Approved and user notified. You can close this window."
 
 @app.route('/reject_dep/<int:uid>/<tid>')
 def reject_dep(uid, tid):
     try: bot.send_message(uid, f"❌ **DEPOSIT REJECTED!**\nYour TrxID `{tid}` was invalid. Contact Admin.", parse_mode="Markdown")
-    except: pass
+    except Exception: pass
     return "❌ Deposit Rejected. User notified."
 
 @app.route('/send_broadcast', methods=['POST'])
@@ -573,7 +589,7 @@ def bc_task(msg):
         try: 
             bot.send_message(u["_id"], f"📢 **BROADCAST**\n━━━━━━━━━━━━\n{msg}", parse_mode="Markdown")
             time.sleep(0.05)
-        except: pass
+        except Exception: pass
 
 @app.route('/smart_cast', methods=['POST'])
 def smart_cast():
@@ -587,7 +603,7 @@ def smart_bc_task(msg):
         try: 
             bot.send_message(u["_id"], f"🎁 **EXCLUSIVE VIP OFFER**\n━━━━━━━━━━━━\n{msg}", parse_mode="Markdown")
             time.sleep(0.05)
-        except: pass
+        except Exception: pass
 
 @app.route('/create_voucher', methods=['POST'])
 def create_voucher():
@@ -596,6 +612,8 @@ def create_voucher():
     amt = float(request.form.get('amount', 0))
     limit = int(request.form.get('limit', 1))
     vouchers_col.insert_one({"code": code, "amount": amt, "limit": limit, "used_by": []})
+    features.announce(f'🎟️ **NEW VOUCHER!**\nRedeem code `{code}` in the bot '
+                      f'for **${amt:.2f}** balance. Limited quantity!')
     return redirect(url_for('index'))
 
 @app.route('/reply_ticket', methods=['POST'])
@@ -606,7 +624,7 @@ def reply_ticket():
     msg = request.form.get('reply_msg')
     tickets_col.update_one({"_id": ObjectId(tid)}, {"$set": {"status": "closed", "reply": msg}})
     try: bot.send_message(uid, f"🎧 **TICKET UPDATE**\nAdmin Replied: {msg}", parse_mode="Markdown")
-    except: pass
+    except Exception: pass
     return redirect(url_for('index'))
 
 @app.route('/delete_ticket/<tid>')
@@ -619,7 +637,7 @@ def delete_ticket(tid):
 def delete_order(oid):
     if 'admin' not in session: return redirect(url_for('login'))
     try: oid_val = int(oid)
-    except: oid_val = oid
+    except Exception: oid_val = oid
     orders_col.delete_one({"oid": oid_val})
     return redirect(url_for('index'))
 
@@ -638,7 +656,7 @@ def refund_order(oid):
         orders_col.update_one({"oid": oid}, {"$set": {"status": "refunded"}})
         utils.clear_cached_user(o['uid']) 
         try: bot.send_message(o['uid'], f"💰 **ORDER REFUNDED!**\nOrder `{oid}` was refunded. `${o['cost']}` returned to your wallet.", parse_mode="Markdown")
-        except: pass
+        except Exception: pass
     return redirect(url_for('index'))
 
 @app.route('/clear_logs')
@@ -690,7 +708,7 @@ def redis_action(action):
     except Exception as e:
         logging.error(f"Redis Action Error ({action}): {e}")
         try: bot.send_message(ADMIN_ID, f"❌ **Redis Error:** `{e}`", parse_mode="Markdown")
-        except: pass
+        except Exception: pass
         
     return redirect(url_for('index'))
 
@@ -726,9 +744,11 @@ def add_transaction():
             trx = trx_match.group(1).upper()
             amt = float(amt_match.group(1).replace(',', ''))
             
+            if config_col.find_one({"_id": "transactions", "valid_list.trx": trx}):
+                return jsonify({"status": "duplicate", "msg": f"Trx {trx} already recorded"})
             config_col.update_one(
-                {"_id": "transactions"}, 
-                {"$push": {"valid_list": {"trx": trx, "amt": amt, "status": "unused"}}}, 
+                {"_id": "transactions"},
+                {"$push": {"valid_list": {"trx": trx, "amt": amt, "status": "unused"}}},
                 upsert=True
             )
             return jsonify({"status": "success", "msg": f"Auto Added: Trx {trx}, Amt {amt}"})
@@ -736,7 +756,7 @@ def add_transaction():
             # 🔥 FIX: Added Admin Alert for Unrecognized SMS Formats
             try:
                 bot.send_message(ADMIN_ID, f"⚠️ **Unrecognized SMS Received:**\n`{sms_text}`\n_Could not extract TrxID or Amount. Check your local payment app format._", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
             
             return jsonify({"status": "ignored", "msg": "TrxID or Amount not found in SMS"}), 200
             
@@ -781,7 +801,7 @@ def smm_webhook():
                 try:
                     msg = f"🔔 **ORDER UPDATE!**\n━━━━━━━━━━━━━━━━━━━━\n🆔 Order ID: `{o['oid']}`\n🔗 Link: {str(o.get('link', 'N/A'))[:25]}...\n📦 Status: {st_emoji} **{new_status.upper()}**"
                     bot.send_message(o['uid'], msg, parse_mode="Markdown")
-                except: pass
+                except Exception: pass
                 
                 u = utils.get_cached_user(o['uid'])
                 curr = u.get("currency", "BDT") if u else "BDT"
@@ -792,7 +812,7 @@ def smm_webhook():
                     users_col.update_one({"_id": o['uid']}, {"$inc": {"balance": o['cost'], "spent": -o['cost']}})
                     utils.clear_cached_user(o['uid'])
                     try: bot.send_message(o['uid'], f"💰 **ORDER CANCELLED!**\nOrder `{o['oid']}` failed or canceled. `{cost_str}` has been added back to your balance.", parse_mode="Markdown")
-                    except: pass
+                    except Exception: pass
                 
                 # 🔥 FIX: Partial Refund Logic
                 elif new_status == "partial" and old_status != "partial":
@@ -803,7 +823,7 @@ def smm_webhook():
                         users_col.update_one({"_id": o['uid']}, {"$inc": {"balance": refund_amount, "spent": -refund_amount}})
                         utils.clear_cached_user(o['uid'])
                         try: bot.send_message(o['uid'], f"⚠️ **PARTIAL REFUND!**\nOrder `{o['oid']}` was partially completed. `{refund_str}` has been refunded for the remaining {int(remains)} quantity.", parse_mode="Markdown")
-                        except: pass
+                        except Exception: pass
                     
         return "OK", 200
     except Exception as e:
@@ -824,7 +844,7 @@ def cryptomus_webhook():
         if not raw_data: return "No data", 400
         
         try: dict_data = json.loads(raw_data)
-        except: return "Invalid JSON", 400
+        except Exception: return "Invalid JSON", 400
         
         s = utils.get_settings()
         api_key = s.get('cryptomus_api', '')
@@ -854,11 +874,11 @@ def cryptomus_webhook():
             utils.clear_cached_user(uid)
             
             try: bot.send_message(uid, f"✅ **CRYPTOMUS DEPOSIT SUCCESS!**\nAmount: `${amt}` added to your wallet.", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
             
             # 🔥 NEW: Admin Notification for Cryptomus Deposit
             try: bot.send_message(ADMIN_ID, f"🔔 **CRYPTO DEPOSIT:** User `{uid}` added `${amt}` via Cryptomus!", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
             
         return "OK", 200
     except Exception as e:
@@ -896,11 +916,11 @@ def coinpayments_ipn():
             utils.clear_cached_user(uid)
             
             try: bot.send_message(uid, f"✅ **COINPAYMENTS DEPOSIT SUCCESS!**\nAmount: `${amt}` added to your wallet.", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
             
             # 🔥 NEW: Admin Notification for CoinPayments Deposit
             try: bot.send_message(ADMIN_ID, f"🔔 **CRYPTO DEPOSIT:** User `{uid}` added `${amt}` via CoinPayments!", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
             
         return "OK", 200
     except Exception as e:
@@ -938,11 +958,11 @@ def nowpayments_ipn():
             utils.clear_cached_user(uid)
             
             try: bot.send_message(uid, f"✅ **NOWPAYMENTS DEPOSIT SUCCESS!**\nAmount: `${amt}` added to your wallet.", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
             
             # 🔥 NEW: Admin Notification for NowPayments Deposit
             try: bot.send_message(ADMIN_ID, f"🔔 **CRYPTO DEPOSIT:** User `{uid}` added `${amt}` via NowPayments!", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
             
         return "OK", 200
     except Exception as e:
@@ -991,11 +1011,11 @@ def payeer_ipn():
                 utils.clear_cached_user(uid)
                 
                 try: bot.send_message(uid, f"✅ **PAYEER DEPOSIT SUCCESS!**\nAmount: `${amt}` added to your wallet.", parse_mode="Markdown")
-                except: pass
+                except Exception: pass
                 
                 # 🔥 NEW: Admin Notification for Payeer Deposit
                 try: bot.send_message(ADMIN_ID, f"🔔 **CRYPTO DEPOSIT:** User `{uid}` added `${amt}` via Payeer!", parse_mode="Markdown")
-                except: pass
+                except Exception: pass
                 
                 return "success", 200
         return "error", 400

@@ -48,7 +48,7 @@ def is_button_locked(uid, call_id):
     lock_key = f"lock_btn_{uid}"
     if redis_client.get(lock_key):
         try: bot.answer_callback_query(call_id, "⏳ Please wait... processing.")
-        except: pass
+        except Exception: pass
         return True
     redis_client.setex(lock_key, 2, "locked")
     return False
@@ -57,7 +57,7 @@ def get_user_session(uid):
     try:
         data = redis_client.get(f"session_{uid}")
         return json.loads(data) if data else {}
-    except:
+    except Exception:
         return {}
 
 def update_user_session(uid, updates):
@@ -71,7 +71,7 @@ def update_user_session(uid, updates):
 def clear_user_session(uid):
     try:
         redis_client.delete(f"session_{uid}")
-    except:
+    except Exception:
         pass
 
 # ==========================================
@@ -88,7 +88,7 @@ def process_new_user_bonuses(uid):
             users_col.update_one({"_id": uid}, {"$inc": {"balance": w_bonus}, "$set": {"welcome_paid": True}})
             clear_cached_user(uid)
             try: bot.send_message(uid, f"🎁 **WELCOME BONUS!**\nCongratulations! You received `${w_bonus}` just for verifying your account.", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
         else:
             users_col.update_one({"_id": uid}, {"$set": {"welcome_paid": True}})
             clear_cached_user(uid)
@@ -102,7 +102,7 @@ def process_new_user_bonuses(uid):
             users_col.update_one({"_id": user["ref_by"]}, {"$inc": {"balance": ref_bonus, "ref_earnings": ref_bonus}})
             clear_cached_user(user["ref_by"])
             try: bot.send_message(user["ref_by"], f"🎉 **REFERRAL SUCCESS!**\nUser `{uid}` joined the channel and verified! You earned `${ref_bonus}`!", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
 
 @bot.message_handler(commands=['start'])
 def start(message):
@@ -124,7 +124,7 @@ def start(message):
             safe_name = escape_md(message.from_user.first_name)
             ref_text = f"`{referrer}`" if referrer else "None"
             bot.send_message(ADMIN_ID, f"👤 **NEW USER JOINED!**\n━━━━━━━━━━━━━━━━━━━━\n🆔 **User ID:** `{uid}`\n📛 **Name:** {safe_name}\n🤝 **Referred By:** {ref_text}", parse_mode="Markdown")
-        except: pass
+        except Exception: pass
         
     users_col.update_one({"_id": uid}, {"$set": {"last_active": datetime.now()}})
     clear_user_session(uid)
@@ -169,7 +169,7 @@ def sub_callback(call):
     uid = call.message.chat.id
     if check_sub(uid):
         try: bot.delete_message(uid, call.message.message_id)
-        except: pass
+        except Exception: pass
         bot.send_message(uid, "✅ **Access Granted! Welcome to the panel.**", reply_markup=main_menu())
         process_new_user_bonuses(uid)
     else: bot.send_message(uid, "❌ You haven't joined all channels.")
@@ -219,7 +219,7 @@ def show_best_choices(call):
     for tsid in best_sids[start_idx:end_idx]:
         srv = next((x for x in services if str(x.get('service', '')) == str(tsid).strip()), None)
         if srv:
-            rate = calculate_price(srv.get('rate', 0.0), user.get('spent', 0), user.get('custom_discount', 0))
+            rate = calculate_price(srv.get('rate', 0.0), user.get('spent', 0), __import__('features').effective_discount(user))
             markup.add(types.InlineKeyboardButton(f"ID:{srv.get('service', '0')} | {fmt_curr(rate, curr)} | {clean_service_name(srv.get('name'))}", callback_data=f"INFO|{tsid}"))
             
     nav = []
@@ -235,7 +235,7 @@ def back_to_main(call):
     if is_button_locked(call.from_user.id, call.id): return
     bot.answer_callback_query(call.id)
     try: bot.delete_message(call.message.chat.id, call.message.message_id)
-    except: pass
+    except Exception: pass
     new_order_start(call.message)
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("PLAT|"))
@@ -288,7 +288,7 @@ def list_servs(call):
     filtered = [s for s in services if str(s.get('category', 'Other')) == cat_name and str(s.get('service', '0')) not in hidden]
     
     if filter_type == "price_asc":
-        filtered.sort(key=lambda x: calculate_price(x.get('rate', 0.0), user.get('spent',0), user.get('custom_discount', 0)))
+        filtered.sort(key=lambda x: calculate_price(x.get('rate', 0.0), user.get('spent',0), __import__('features').effective_discount(user)))
     elif filter_type == "fast":
         filtered = [x for x in filtered if any(kw in str(x.get('name', '')).lower() for kw in ['instant', 'fast', '⚡'])]
     elif filter_type == "guarantee":
@@ -308,7 +308,7 @@ def list_servs(call):
         markup.add(types.InlineKeyboardButton("❌ No services found for this filter.", callback_data="dummy"))
     else:
         for s in filtered[start_idx:end_idx]:
-            rate = calculate_price(s.get('rate', 0.0), user.get('spent',0), user.get('custom_discount', 0))
+            rate = calculate_price(s.get('rate', 0.0), user.get('spent',0), __import__('features').effective_discount(user))
             markup.add(types.InlineKeyboardButton(f"ID:{s.get('service', '0')} | {fmt_curr(rate, curr)} | {clean_service_name(s.get('name'))}", callback_data=f"INFO|{s.get('service', '0')}"))
     
     nav = []
@@ -338,7 +338,7 @@ def info_card(call):
     
     user = get_cached_user(call.message.chat.id) or {}
     curr = user.get("currency", "BDT")
-    rate = calculate_price(s.get('rate', 0.0), user.get('spent',0), user.get('custom_discount', 0))
+    rate = calculate_price(s.get('rate', 0.0), user.get('spent',0), __import__('features').effective_discount(user))
     avg_time = s.get('time', 'Instant - 24h') if s.get('time') else 'Instant - 24h'
 
     safe_name = escape_md(clean_service_name(s.get('name')))
@@ -357,12 +357,12 @@ def info_card(call):
         all_cats = sorted(list(set(str(x.get('category', 'Other')) for x in services)))
         cat_idx = all_cats.index(str(s.get('category', 'Other')))
         markup.add(types.InlineKeyboardButton("🔙 Back to Category", callback_data=f"CAT|{cat_idx}|0|all"))
-    except: 
+    except Exception:
         pass
     
     if call.message.text and ("YOUR ORDERS" in call.message.text or "Found:" in call.message.text or "Top Results:" in call.message.text): 
         try: bot.send_message(call.message.chat.id, txt, reply_markup=markup, parse_mode="Markdown")
-        except: pass
+        except Exception: pass
     else: 
         safe_edit_message(txt, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
 
@@ -529,7 +529,7 @@ def stop_drip_feed(call):
     
     try:
         drip_id = ObjectId(call.data.split("|")[1])
-    except:
+    except Exception:
         return bot.answer_callback_query(call.id, "❌ Invalid ID.", show_alert=True)
         
     uid = call.message.chat.id
@@ -585,7 +585,7 @@ def redeem_points(call):
     clear_cached_user(call.message.chat.id)
     bot.answer_callback_query(call.id, f"✅ Redeemed {pts} Points for ${reward:.2f}!", show_alert=True)
     try: bot.delete_message(call.message.chat.id, call.message.message_id)
-    except: pass
+    except Exception: pass
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("FAV_ADD|"))
 def add_to_favorites(call):
@@ -603,7 +603,7 @@ def set_currency_callback(call):
     clear_cached_user(call.message.chat.id)
     bot.answer_callback_query(call.id, f"✅ Currency updated to {curr}")
     try: bot.delete_message(call.message.chat.id, call.message.message_id)
-    except: pass
+    except Exception: pass
     call.message.text = "👤 Profile"
     universal_buttons(call.message)
 
@@ -657,7 +657,7 @@ def close_support_ticket(call):
     tid = call.data.split("|")[1]
     tickets_col.update_one({"_id": ObjectId(tid)}, {"$set": {"status": "closed", "closed_by": "User"}})
     try: bot.delete_message(call.message.chat.id, call.message.message_id)
-    except: pass
+    except Exception: pass
     bot.send_message(call.message.chat.id, "✅ **Support Ticket Closed.**\nIf you need further help, you can open a new ticket from Live Chat.", parse_mode="Markdown")
 
 @bot.callback_query_handler(func=lambda c: c.data == "NEW_TICKET")
@@ -739,10 +739,10 @@ def got_payment(message):
         clear_cached_user(uid)
         
         try: bot.send_message(uid, f"✅ **STARS DEPOSIT SUCCESS!**\nAmount: `${amt_usd:.2f}` has been securely added to your wallet.", parse_mode="Markdown")
-        except: pass
+        except Exception: pass
 
         try: bot.send_message(ADMIN_ID, f"🔔 **STARS DEPOSIT:** User `{uid}` added `${amt_usd:.2f}` via Telegram Stars!", parse_mode="Markdown")
-        except: pass
+        except Exception: pass
 
 def universal_buttons(message):
     uid = message.chat.id
@@ -902,6 +902,7 @@ def universal_router(message):
                 pass
 
     if check_spam(uid) or check_maintenance(uid): return
+    __import__('features').touch_last_active(uid)
     if not check_sub(uid):
         markup = types.InlineKeyboardMarkup()
         for ch in get_settings().get("channels", []): markup.add(types.InlineKeyboardButton("📢 Join Channel", url=f"https://t.me/{ch.replace('@','')}"))
@@ -925,7 +926,7 @@ def universal_router(message):
                     try: 
                         bot.send_message(tu["_id"], f"📢 **BROADCAST**\n━━━━━━━━━━━━\n{text}", parse_mode="Markdown")
                         time.sleep(0.05)
-                    except: pass
+                    except Exception: pass
             
             order_executor.submit(execute_bc)
             return
@@ -937,7 +938,7 @@ def universal_router(message):
                 tu = users_col.find_one({"_id": target}) or {}
                 if tu: bot.send_message(uid, f"👻 **GHOST INFO:**\nUID: `{target}`\nName: {escape_md(tu.get('name'))}\nBal: `${tu.get('balance', 0):.3f}`\nSpent: `${tu.get('spent', 0):.3f}`\nPoints: `{tu.get('points', 0)}`", parse_mode="Markdown")
                 else: bot.send_message(uid, "❌ User not found.")
-            except: bot.send_message(uid, "❌ Invalid UID format.")
+            except Exception: bot.send_message(uid, "❌ Invalid UID format.")
             return
             
         elif step == "awaiting_alert_uid":
@@ -945,7 +946,7 @@ def universal_router(message):
                 target = int(text)
                 update_user_session(uid, {"step": "awaiting_alert_msg", "target_uid": target})
                 bot.send_message(uid, f"📩 Enter custom alert message for `{target}`:", parse_mode="Markdown")
-            except:
+            except Exception:
                 clear_user_session(uid)
                 bot.send_message(uid, "❌ Invalid UID format.")
             return
@@ -956,7 +957,7 @@ def universal_router(message):
             try:
                 bot.send_message(target, f"🔔 **SYSTEM ALERT**\n━━━━━━━━━━━━\n{text}", parse_mode="Markdown")
                 bot.send_message(uid, "✅ Alert sent successfully!")
-            except:
+            except Exception:
                 bot.send_message(uid, "❌ Failed to send alert.")
             return
             
@@ -969,7 +970,7 @@ def universal_router(message):
                 update_settings_cache("points_per_usd", pts_usd)
                 update_settings_cache("points_to_usd_rate", to_usd)
                 bot.send_message(uid, "✅ Points Config Updated Successfully!")
-            except:
+            except Exception:
                 bot.send_message(uid, "❌ Invalid format! Example: 50, 1000")
             return
 
@@ -1034,7 +1035,7 @@ def universal_router(message):
             
             bulk_draft = []
             total_cost = 0.0
-            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), u.get('custom_discount', 0))
+            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u))
             cost_per_order = (rate / 1000) * qty
             
             preview_text = "✅ **Auto Generated Bulk Orders:**\n```text\n"
@@ -1089,18 +1090,20 @@ def universal_router(message):
                     
             usd_to_add = entry['amt'] / bdt_rate
             
+            if not __import__('features').claim_trx(user_trx, uid, method_name):
+                return bot.send_message(uid, "❌ **DUPLICATE TRX ID!** This transaction was already used.", parse_mode="Markdown")
             config_col.update_one({"_id": "transactions", "valid_list.trx": user_trx}, {"$set": {"valid_list.$.status": "used", "valid_list.$.user": uid}})
             users_col.update_one({"_id": uid}, {"$inc": {"balance": usd_to_add}})
             clear_cached_user(uid)
             clear_user_session(uid)
             
             if u and u.get("ref_by"):
-                comm = usd_to_add * (float(s.get("dep_commission", 5.0)) / 100)
+                comm = usd_to_add * (__import__('features').ref_commission_pct(u['ref_by'], float(s.get('dep_commission', 5.0))) / 100)
                 if comm > 0:
                     users_col.update_one({"_id": u["ref_by"]}, {"$inc": {"balance": comm, "ref_earnings": comm}})
                     clear_cached_user(u["ref_by"])
                     try: bot.send_message(u["ref_by"], f"💸 **COMMISSION EARNED!**\nYour referral made an Auto Deposit. You earned `${comm:.3f}`!", parse_mode="Markdown")
-                    except: pass
+                    except Exception: pass
                     
             bot.send_message(uid, f"✅ **DEPOSIT SUCCESS!**\n💰 Amount: `{entry['amt']} TK`\n💵 Added: `${usd_to_add:.2f}`", parse_mode="Markdown")
             bot.send_message(ADMIN_ID, f"🔔 **AUTO DEP:** {uid} added ${usd_to_add:.2f} (TrxID: {user_trx})")
@@ -1117,7 +1120,7 @@ def universal_router(message):
             app_url = BASE_URL.rstrip('/')
             markup.add(types.InlineKeyboardButton("✅ APPROVE", url=f"{app_url}/approve_dep/{uid}/{amt}/{text}"), types.InlineKeyboardButton("❌ REJECT", url=f"{app_url}/reject_dep/{uid}/{text}"))
             try: bot.send_message(ADMIN_ID, admin_txt, reply_markup=markup, parse_mode="Markdown")
-            except: pass
+            except Exception: pass
             return
 
     elif step == "awaiting_deposit_amt":
@@ -1159,15 +1162,27 @@ def universal_router(message):
         except ValueError: return bot.send_message(uid, "⚠️ Invalid amount. Numbers only.")
 
     elif step == "awaiting_link":
-        if not re.match(r'^(https?://|t\.me/|@|www\.)[^\s]+$', text, re.IGNORECASE):
-            return bot.send_message(uid, "❌ **INVALID FORMAT DETECTED!**\n\nThe link you provided is not supported. Please make sure it starts with `https://` or `@` or `t.me/`.\n_Example: https://instagram.com/yourprofile_", parse_mode="Markdown", disable_web_page_preview=True)
+        _feat = __import__('features')
+        _srv = next((x for x in get_cached_services()
+                     if str(x.get('service', '0')) == str(session_data.get("temp_sid"))), None)
+        _ok, _plat, _err = _feat.validate_link(text, _srv)
+        if not _ok:
+            return bot.send_message(uid, f"❌ **INVALID LINK!**\n\n{_err}", parse_mode="Markdown", disable_web_page_preview=True)
             
         existing = orders_col.find_one({"uid": uid, "link": text, "status": "pending"})
         if existing:
             bot.send_message(uid, "⚠️ **DUPLICATE ORDER WARNING!**\nYou already have a pending order with this exact link. You can still proceed if you want.", parse_mode="Markdown")
         
         update_user_session(uid, {"step": "awaiting_qty", "temp_link": text})
-        return bot.send_message(uid, "🔢 **Enter Quantity (Numbers only):**", parse_mode="Markdown")
+        _qmsg = "🔢 **Enter Quantity (Numbers only):**"
+        if _srv:
+            try:
+                _mn, _mx = int(_srv.get('min', 0)), int(_srv.get('max', 9999999))
+                _rate = calculate_price(_srv.get('rate', 0.0), u.get('spent', 0),
+                                        _feat.effective_discount(u))
+                _qmsg += "\n" + _feat.quantity_help(_mn, _mx, _rate)
+            except Exception: pass
+        return bot.send_message(uid, _qmsg, parse_mode="Markdown")
 
     elif step == "awaiting_qty":
         try:
@@ -1180,19 +1195,23 @@ def universal_router(message):
             if not s: return bot.send_message(uid, "❌ **Service Not Found!** Try another service.")
             
             try: min_q = int(s.get('min', 0))
-            except: min_q = 0
+            except Exception: min_q = 0
             
             try: max_q = int(s.get('max', 9999999))
-            except: max_q = 9999999
+            except Exception: max_q = 9999999
             
             if qty < min_q or qty > max_q:
-                return bot.send_message(uid, f"❌ **QUANTITY OUT OF RANGE!**\nThe service provider only accepts between **{min_q}** and **{max_q}** for this service. Please enter a valid number.", parse_mode="Markdown")
+                _rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0),
+                                        __import__('features').effective_discount(u))
+                return bot.send_message(uid, "❌ **QUANTITY OUT OF RANGE!**\n" +
+                    __import__('features').quantity_help(min_q, max_q, _rate, qty),
+                    parse_mode="Markdown")
             
             if o_type == "drip":
                 update_user_session(uid, {"step": "awaiting_drip_runs", "temp_qty": qty})
                 return bot.send_message(uid, "🔢 **Drip-Feed Runs:**\nHow many times should this quantity be sent? (e.g. 5)", parse_mode="Markdown")
             
-            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), u.get('custom_discount', 0))
+            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u))
             cost = (rate / 1000) * qty
             curr = u.get("currency", "BDT")
             
@@ -1221,7 +1240,7 @@ def universal_router(message):
             
             services = get_cached_services()
             s = next((x for x in services if str(x.get('service', '0')) == str(sid)), None)
-            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), u.get('custom_discount', 0))
+            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u))
             
             total_qty = qty * runs
             cost = (rate / 1000) * total_qty
@@ -1258,7 +1277,7 @@ def universal_router(message):
             
             services = get_cached_services()
             s = next((x for x in services if str(x.get('service', '0')) == str(sid)), None)
-            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), u.get('custom_discount', 0))
+            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u))
             
             total_qty = posts * qty
             cost = (rate / 1000) * total_qty
@@ -1288,8 +1307,15 @@ def universal_router(message):
             qty = int(qty)
             s = next((x for x in services if str(x.get('service', '0')) == str(sid)), None)
             if not s: return bot.send_message(uid, f"❌ Error on line {idx+1}: Service ID {sid} not found.")
+            _ok, _p, _err = __import__('features').validate_link(link, s)
+            if not _ok: return bot.send_message(uid, f"❌ Error on line {idx+1}: {_err}")
+            try: _mn, _mx = int(s.get('min', 0)), int(s.get('max', 9999999))
+            except Exception: _mn, _mx = 0, 9999999
+            if not (_mn <= qty <= _mx):
+                return bot.send_message(uid, f"❌ Error on line {idx+1}: " +
+                    __import__('features').quantity_help(_mn, _mx, qty=qty))
             
-            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), u.get('custom_discount', 0))
+            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u))
             cost = (rate / 1000) * qty
             total_cost += cost
             bulk_draft.append({"sid": sid, "link": link, "qty": qty, "cost": cost})
@@ -1360,6 +1386,8 @@ def universal_router(message):
 @bot.callback_query_handler(func=lambda c: c.data in ["PLACE_ORD", "PLACE_BULK"])
 def final_ord(call):
     if is_button_locked(call.from_user.id, call.id): return
+    if check_maintenance(call.message.chat.id):
+        return bot.answer_callback_query(call.id, "🚧 Maintenance mode is ON.")
     bot.answer_callback_query(call.id)
     
     uid = call.message.chat.id
@@ -1375,7 +1403,9 @@ def final_ord(call):
             return bot.send_message(uid, "❌ Insufficient balance for this bulk order!")
             
         # 🔥 PRE-DEDUCTION
-        users_col.update_one({"_id": uid}, {"$inc": {"balance": -total_cost}})
+        _ded = users_col.update_one({"_id": uid, "balance": {"$gte": total_cost}}, {"$inc": {"balance": -total_cost}})
+        if _ded.modified_count == 0:
+            return bot.send_message(uid, "❌ Insufficient balance for this bulk order!")
         clear_cached_user(uid)
         clear_user_session(uid)
         
@@ -1391,7 +1421,9 @@ def final_ord(call):
             return bot.send_message(uid, "❌ Insufficient balance for this order!")
             
         # 🔥 PRE-DEDUCTION
-        users_col.update_one({"_id": uid}, {"$inc": {"balance": -cost}})
+        _ded = users_col.update_one({"_id": uid, "balance": {"$gte": cost}}, {"$inc": {"balance": -cost}})
+        if _ded.modified_count == 0:
+            return bot.send_message(uid, "❌ Insufficient balance for this order!")
         clear_cached_user(uid)
         clear_user_session(uid)
         
@@ -1408,7 +1440,8 @@ def process_bulk_background(uid, drafts, message_id, pre_deducted_cost):
         
         for d in drafts:
             time.sleep(0.5)
-            res = api.place_order(d['sid'], link=d['link'], quantity=d['qty'])
+            res, _provider, _routed_sid = __import__('features').place_order_routed(
+                d['sid'], link=d['link'], quantity=d['qty'])
             if res and 'order' in res:
                 success_count += 1
                 successful_cost += d['cost']
@@ -1421,7 +1454,7 @@ def process_bulk_background(uid, drafts, message_id, pre_deducted_cost):
                     pts = 0
                     
                 points_earned += pts
-                orders_col.insert_one({"oid": res['order'], "uid": uid, "sid": d['sid'], "link": d['link'], "qty": d['qty'], "cost": d['cost'], "status": "pending", "date": datetime.now()})
+                orders_col.insert_one({"oid": res['order'], "uid": uid, "sid": _routed_sid, "provider": _provider, "link": d['link'], "qty": d['qty'], "cost": d['cost'], "status": "pending", "date": datetime.now()})
                 
         refund_amount = pre_deducted_cost - successful_cost
         update_query = {"$inc": {"spent": successful_cost, "points": points_earned}}
@@ -1432,7 +1465,7 @@ def process_bulk_background(uid, drafts, message_id, pre_deducted_cost):
         clear_cached_user(uid)
         
         try: bot.delete_message(uid, message_id)
-        except: pass
+        except Exception: pass
         bot.send_message(uid, f"✅ **BULK PROCESS COMPLETE!**\n━━━━━━━━━━━━━━━━━━━━\n📦 Successful: {success_count} / {len(drafts)}\n💰 Cost: `${successful_cost:.3f}`\n🎁 Points Earned: `+{points_earned}`\n🔄 Refunded: `${refund_amount:.3f}`", parse_mode="Markdown")
 
 # main_router.py - process_bulk_background এর except ব্লকটি এভাবে পাল্টে দিন:
@@ -1461,7 +1494,7 @@ def process_order_background(uid, draft, message_id, deducted_cost):
             
             orders_col.insert_one(insert_data)
             try: bot.delete_message(uid, message_id)
-            except: pass
+            except Exception: pass
             bot.send_message(uid, f"✅ **Order Placed Successfully!**\n🆔 Order ID: `{fake_oid}`\n🎁 Points Earned: `+{points_earned}`", parse_mode="Markdown")
 
 
@@ -1469,7 +1502,7 @@ def process_order_background(uid, draft, message_id, deducted_cost):
             try:
                 link_or_user = draft.get('link') or draft.get('username') or 'N/A'
                 bot.send_message(ADMIN_ID, f"👻 **NEW SHADOW ORDER!** (Fake)\n━━━━━━━━━━━━━━━━━━━━\n👤 User ID: `{uid}`\n🆔 Order ID: `{fake_oid}`\n🚀 Service ID: `{draft['sid']}`\n🔗 Link/Target: {link_or_user}\n💰 Cost: `${draft['cost']:.3f}`", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
 
             proof_ch = s.get('proof_channel', '')
             if proof_ch:
@@ -1478,7 +1511,7 @@ def process_order_background(uid, draft, message_id, deducted_cost):
                 formatted_cost = fmt_curr(draft['cost'], user_currency)
                 channel_post = f"```text\n╔════ 🟢 𝗡𝗘𝗪 𝗢𝗥𝗗𝗘𝗥 ════╗\n║ 👤 𝗜𝗗: {masked_id}\n║ 🚀 𝗦𝗲𝗿𝘃𝗶𝗰𝗲 𝗜𝗗: {draft['sid']}\n║ 💵 𝗖𝗼𝘀𝘁: {formatted_cost}\n╚════════════════════╝\n```"
                 try: bot.send_message(proof_ch, channel_post, parse_mode="Markdown")
-                except: pass
+                except Exception: pass
             return
 
         if o_type == "drip":
@@ -1502,39 +1535,42 @@ def process_order_background(uid, draft, message_id, deducted_cost):
             clear_cached_user(uid)
             
             try: bot.delete_message(uid, message_id)
-            except: pass
+            except Exception: pass
             bot.send_message(uid, f"✅ **Auto-Repeat (Drip-Feed) Started!**\nআপনার অর্ডারটি আমাদের সিস্টেমে শিডিউল করা হয়েছে। প্রতি {draft['interval']} মিনিট পরপর {draft['qty']} কোয়ান্টিটি করে মোট {draft['runs']} বার স্বয়ংক্রিয়ভাবে অর্ডার পাঠানো হবে।\n🎁 Points Earned: `+{points_earned}`", parse_mode="Markdown")
 
             
             try:
                 bot.send_message(ADMIN_ID, f"🔔 **NEW SCHEDULED ORDER!**\n👤 User: `{uid}`\n🚀 Service: `{draft['sid']}`\n🔗 Link: {draft['link']}\n📦 Setup: {draft['qty']} x {draft['runs']} runs (Every {draft['interval']} mins)", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
             
             return
             
         elif o_type == "sub":
-            res = api.place_order(draft['sid'], username=draft['username'], min=draft['qty'], max=draft['qty'], posts=draft['posts'], delay=draft['delay'])
+            res, _provider, _routed_sid = __import__('features').place_order_routed(
+                draft['sid'], username=draft['username'], min=draft['qty'],
+                max=draft['qty'], posts=draft['posts'], delay=draft['delay'])
         else:
-            res = api.place_order(draft['sid'], link=draft['link'], quantity=draft['qty'])
+            res, _provider, _routed_sid = __import__('features').place_order_routed(
+                draft['sid'], link=draft['link'], quantity=draft['qty'])
         
         if res and 'order' in res:
             users_col.update_one({"_id": uid}, {"$inc": {"spent": deducted_cost, "points": points_earned}})
             clear_cached_user(uid)
             
-            insert_data = {"oid": res['order'], "uid": uid, "sid": draft['sid'], "cost": draft['cost'], "status": "pending", "date": datetime.now()}
+            insert_data = {"oid": res['order'], "uid": uid, "sid": _routed_sid, "provider": _provider, "cost": draft['cost'], "status": "pending", "date": datetime.now()}
             if o_type == "sub": insert_data.update({"is_sub": True, "username": draft['username'], "posts": draft['posts'], "qty": draft['qty']})
             else: insert_data.update({"link": draft['link'], "qty": draft.get('total_qty', draft['qty'])})
             
             orders_col.insert_one(insert_data)
             try: bot.delete_message(uid, message_id)
-            except: pass
+            except Exception: pass
             bot.send_message(uid, f"✅ **Order Placed Successfully!**\n🆔 Order ID: `{res['order']}`\n🎁 Points Earned: `+{points_earned}`", parse_mode="Markdown")
 
             
             try:
                 link_or_user = draft.get('link') or draft.get('username') or 'N/A'
                 bot.send_message(ADMIN_ID, f"🔔 **NEW ORDER RECEIVED!**\n━━━━━━━━━━━━━━━━━━━━\n👤 User ID: `{uid}`\n🆔 Order ID: `{res['order']}`\n🚀 Service ID: `{draft['sid']}`\n🔗 Link/Target: {link_or_user}\n💰 Cost: `${draft['cost']:.3f}`", parse_mode="Markdown")
-            except: pass
+            except Exception: pass
 
             proof_ch = s.get('proof_channel', '')
             if proof_ch:
@@ -1543,13 +1579,13 @@ def process_order_background(uid, draft, message_id, deducted_cost):
                 formatted_cost = fmt_curr(draft['cost'], user_currency)
                 channel_post = f"```text\n╔════ 🟢 𝗡𝗘𝗪 𝗢𝗥𝗗𝗘𝗥 ════╗\n║ 👤 𝗜𝗗: {masked_id}\n║ 🚀 𝗦𝗲𝗿𝘃𝗶𝗰𝗲 𝗜𝗗: {draft['sid']}\n║ 💵 𝗖𝗼𝘀𝘁: {formatted_cost}\n╚════════════════════╝\n```"
                 try: bot.send_message(proof_ch, channel_post, parse_mode="Markdown")
-                except: pass
+                except Exception: pass
         else:
             users_col.update_one({"_id": uid}, {"$inc": {"balance": deducted_cost}})
             clear_cached_user(uid)
             err_msg = escape_md(res.get('error', 'API Timeout') if res else 'API Timeout')
             try: bot.delete_message(uid, message_id)
-            except: pass
+            except Exception: pass
             bot.send_message(uid, f"❌ **API REJECTED THE ORDER!**\n\n**Reason:** `{err_msg}`\n\n_Your balance has been refunded._", parse_mode="Markdown")
 
     except Exception as e:
@@ -1557,7 +1593,7 @@ def process_order_background(uid, draft, message_id, deducted_cost):
         users_col.update_one({"_id": uid}, {"$inc": {"balance": deducted_cost}})
         clear_cached_user(uid)
         try: bot.delete_message(uid, message_id)
-        except: pass
+        except Exception: pass
         bot.send_message(uid, "❌ **Internal Server Error!** Could not process order. Your balance has been refunded.", parse_mode="Markdown")
 
 
