@@ -67,7 +67,8 @@ try:
     redis_client.ping()
     logging.info("✅ Redis Engine Connected Successfully! Lightning Speed ON 🚀")
 except Exception as e:
-    logging.error(f"❌ REDIS CONNECTION FAILED: {e}")
+    logging.error(f"❌ REDIS CONNECTION FAILED: {e} — using in-memory fallback")
+    redis_client = _FakeRedis()
 
 # ==========================================
 # 5. MONGODB INDEXING (100x SPEED BOOST)
