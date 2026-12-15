@@ -38,7 +38,7 @@ bot = telebot.TeleBot(BOT_TOKEN, threaded=False, exception_handler=CrashPrevente
 # 3. MONGODB CONNECTION (Optimized for Gunicorn)
 # ==========================================
 # Gunicorn-এর একাধিক ওয়ার্কার সামলানোর জন্য Pool Size বাড়ানো হয়েছে
-mongo_options = "&maxPoolSize=50&connectTimeoutMS=10000" if "?" in MONGO_URL else "?maxPoolSize=50&connectTimeoutMS=10000"
+mongo_options = "&maxPoolSize=50&connectTimeoutMS=10000&serverSelectionTimeoutMS=5000" if "?" in MONGO_URL else "?maxPoolSize=50&connectTimeoutMS=10000&serverSelectionTimeoutMS=5000"
 client = MongoClient(MONGO_URL + mongo_options)
 
 try:
@@ -56,6 +56,41 @@ tickets_col = db['tickets']
 vouchers_col = db['vouchers']
 logs_col = db['logs'] 
 scheduled_col = db['scheduled_orders'] # 🔥 NEW: Custom Drip-Feed Collection
+
+
+class _FakeRedis:
+    """In-memory fallback when REDIS_URL is not configured (single instance only)."""
+    def __init__(self):
+        import threading, time as _t
+        self._d = {}; self._exp = {}; self._lock = threading.Lock(); self._t = _t
+    def _alive(self, k):
+        e = self._exp.get(k)
+        if e and self._t.time() > e:
+            self._d.pop(k, None); self._exp.pop(k, None); return False
+        return k in self._d
+    def get(self, k):
+        with self._lock: return self._d.get(k) if self._alive(k) else None
+    def set(self, k, v, ex=None):
+        with self._lock:
+            self._d[k] = str(v)
+            if ex: self._exp[k] = self._t.time() + ex
+        return True
+    def setex(self, k, seconds, v): return self.set(k, v, ex=seconds)
+    def delete(self, *ks):
+        n = 0
+        with self._lock:
+            for k in ks:
+                if self._d.pop(k, None) is not None: n += 1
+                self._exp.pop(k, None)
+        return n
+    def incr(self, k):
+        with self._lock:
+            v = int(self._d.get(k, 0)) + 1 if self._alive(k) else 1
+            self._d[k] = str(v); return v
+    def expire(self, k, seconds):
+        with self._lock: self._exp[k] = self._t.time() + seconds
+        return True
+    def ping(self): return True
 
 # ==========================================
 # 4. REDIS CONNECTION (FAST CACHE ENGINE - OPTIMIZED)
