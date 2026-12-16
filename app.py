@@ -28,6 +28,7 @@ import utils
 import features
 import admin
 import main_router
+import admin_panel
 
 app = Flask(__name__)
 # 🔥 FIX: Aligned SECRET_KEY with config.py to prevent session decoding mismatches
@@ -35,6 +36,7 @@ app.secret_key = SECRET_KEY
 
 # 🔥 ADMIN PANEL SECURITY (Cookie Theft Protection)
 features.register_routes(app)
+admin_panel.register_admin_panel(app)
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 # app.config['SESSION_COOKIE_SECURE'] = True  # (Render-এ HTTPS থাকলে এটি Enable করতে পারেন)
@@ -253,9 +255,11 @@ def index():
     services_json = json.dumps(services)
     saved_service_orders_json = json.dumps(saved_service_orders)
 
-    return render_template('admin.html', **stats, users=users, orders=orders, tickets=tickets, vouchers=vouchers, 
+    ctx = admin_panel.panel_context(request)
+    orders = ctx.pop('orders', orders)  # order search/filter overrides list
+    return render_template('admin.html', **stats, users=users, orders=orders, tickets=tickets, vouchers=vouchers,
                            unique_categories=unique_categories, services_json=services_json, saved_service_orders=saved_service_orders_json,
-                           page=page, total_pages=total_pages, system_logs=system_logs, search_query=search_query)
+                           page=page, total_pages=total_pages, system_logs=system_logs, search_query=search_query, **ctx)
 
 
 @app.route('/login', methods=['GET', 'POST'])
@@ -455,7 +459,8 @@ def save_settings():
     utils.local_settings_cache = current_settings
     utils.last_settings_update = time.time()
     
-    try: 
+    admin_panel.audit('settings_save', f"margin={current_settings.get('profit_margin')} maintenance={current_settings.get('maintenance')}", request.remote_addr)
+    try:
         redis_client.setex("settings_cache", 60, json.dumps(current_settings))
         # Clear services cache so external APIs are fetched on the next order request
         redis_client.delete("services_cache")
@@ -491,6 +496,7 @@ def edit_user():
         users_col.update_one({"_id": uid}, {"$set": update_query, "$inc": {"balance": -bal_val}})
         
     utils.clear_cached_user(uid)
+    admin_panel.audit('edit_user', f'uid={uid} bal_action={bal_action} bal_val={bal_val}', request.remote_addr)
     return redirect(url_for('index'))
 
 @app.route('/add_fake_user', methods=['POST'])
@@ -552,6 +558,7 @@ def ban_user(uid):
     if 'admin' not in session: return redirect(url_for('login'))
     users_col.update_one({"_id": uid}, {"$set": {"banned": True}})
     utils.clear_cached_user(uid)
+    admin_panel.audit('ban_user', f'uid={uid}', request.remote_addr)
     return redirect(url_for('index'))
 
 @app.route('/unban_user/<int:uid>')
@@ -559,6 +566,7 @@ def unban_user(uid):
     if 'admin' not in session: return redirect(url_for('login'))
     users_col.update_one({"_id": uid}, {"$set": {"banned": False}})
     utils.clear_cached_user(uid)
+    admin_panel.audit('unban_user', f'uid={uid}', request.remote_addr)
     return redirect(url_for('index'))
 
 @app.route('/distribute_rewards')
@@ -594,6 +602,13 @@ def reset_monthly():
 
 @app.route('/approve_dep/<int:uid>/<amt>/<tid>')
 def approve_dep(uid, amt, tid):
+    # New manual deposits have a pending record: decide it exactly once
+    # (amount comes from the record, not the URL) and stop here.
+    if admin_panel.decide_deposit_by_trx(uid, tid, 'approve'):
+        admin_panel.audit('deposit_approve_telegram', f'uid={uid} trx={tid}', request.remote_addr)
+        return "✅ Deposit Approved and user notified. You can close this window."
+    if 'admin' not in session:
+        return "⚠️ This deposit was already decided or needs admin panel login.", 403
     users_col.update_one({"_id": uid}, {"$inc": {"balance": float(amt)}})
     utils.clear_cached_user(uid)
     u = users_col.find_one({"_id": uid})
@@ -611,6 +626,11 @@ def approve_dep(uid, amt, tid):
 
 @app.route('/reject_dep/<int:uid>/<tid>')
 def reject_dep(uid, tid):
+    if admin_panel.decide_deposit_by_trx(uid, tid, 'reject'):
+        admin_panel.audit('deposit_reject_telegram', f'uid={uid} trx={tid}', request.remote_addr)
+        return "❌ Deposit Rejected. User notified."
+    if 'admin' not in session:
+        return "⚠️ This deposit was already decided or needs admin panel login.", 403
     try: bot.send_message(uid, f"❌ **DEPOSIT REJECTED!**\nYour TrxID `{tid}` was invalid. Contact Admin.", parse_mode="Markdown")
     except Exception: pass
     return "❌ Deposit Rejected. User notified."
@@ -619,29 +639,25 @@ def reject_dep(uid, tid):
 def send_bc():
     if 'admin' not in session: return redirect(url_for('login'))
     msg = request.form.get('msg')
-    threading.Thread(target=bc_task, args=(msg,)).start()
+    admin_panel.audit('broadcast', f'msg={str(msg)[:120]}', request.remote_addr)
+    threading.Thread(target=bc_task, args=(msg,), daemon=True).start()
     return redirect(url_for('index'))
-    
+
 def bc_task(msg):
-    for u in users_col.find({"is_fake": {"$ne": True}}):
-        try: 
-            bot.send_message(u["_id"], f"📢 **BROADCAST**\n━━━━━━━━━━━━\n{msg}", parse_mode="Markdown")
-            time.sleep(0.05)
-        except Exception: pass
+    sent = admin_panel.send_broadcast_now(msg)
+    admin_panel.log_broadcast(msg, recipients=sent)
 
 @app.route('/smart_cast', methods=['POST'])
 def smart_cast():
     if 'admin' not in session: return redirect(url_for('login'))
     msg = request.form.get('msg')
-    threading.Thread(target=smart_bc_task, args=(msg,)).start()
+    admin_panel.audit('broadcast_vip', f'msg={str(msg)[:120]}', request.remote_addr)
+    threading.Thread(target=smart_bc_task, args=(msg,), daemon=True).start()
     return redirect(url_for('index'))
 
 def smart_bc_task(msg):
-    for u in users_col.find({"spent": {"$gt": 0}, "is_fake": {"$ne": True}}):
-        try: 
-            bot.send_message(u["_id"], f"🎁 **EXCLUSIVE VIP OFFER**\n━━━━━━━━━━━━\n{msg}", parse_mode="Markdown")
-            time.sleep(0.05)
-        except Exception: pass
+    sent = admin_panel.send_broadcast_now(msg, audience='spenders')
+    admin_panel.log_broadcast(msg, recipients=sent, audience='spenders')
 
 @app.route('/create_voucher', methods=['POST'])
 def create_voucher():
@@ -653,6 +669,7 @@ def create_voucher():
     try: limit = int(float(request.form.get('limit', 1)))
     except Exception: limit = 1
     vouchers_col.insert_one({"code": code, "amount": amt, "limit": limit, "used_by": []})
+    admin_panel.audit('voucher_create', f'code={code} amt={amt} limit={limit}', request.remote_addr)
     features.announce(f'🎟️ **NEW VOUCHER!**\nRedeem code `{code}` in the bot '
                       f'for **${amt:.2f}** balance. Limited quantity!')
     return redirect(url_for('index'))
@@ -691,11 +708,9 @@ def override_order(oid, status):
 @app.route('/refund_order/<int:oid>')
 def refund_order(oid):
     if 'admin' not in session: return redirect(url_for('login'))
-    o = orders_col.find_one({"oid": oid})
-    if o and o.get('status') not in ['refunded', 'canceled']:
-        users_col.update_one({"_id": o['uid']}, {"$inc": {"balance": o['cost'], "spent": -o['cost']}})
-        orders_col.update_one({"oid": oid}, {"$set": {"status": "refunded"}})
-        utils.clear_cached_user(o['uid']) 
+    o = admin_panel.refund_order_atomic(oid)
+    if o:
+        admin_panel.audit('order_refund', f"oid={oid} uid={o['uid']} cost={o.get('cost')}", request.remote_addr)
         try: bot.send_message(o['uid'], f"💰 **ORDER REFUNDED!**\nOrder `{oid}` was refunded. `${o['cost']}` returned to your wallet.", parse_mode="Markdown")
         except Exception: pass
     return redirect(url_for('index'))

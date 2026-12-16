@@ -6,6 +6,7 @@
     <title>NEXUS - Titan Admin Panel</title>
     
     <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     
@@ -50,6 +51,12 @@
             <button data-tab="orders" onclick="switchTab('orders', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
                 <i class="fas fa-shopping-cart w-5 text-center"></i> Order History
             </button>
+            <button data-tab="deposits" onclick="switchTab('deposits', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800 relative">
+                <i class="fas fa-money-bill-wave w-5 text-center"></i> Deposits{% if pending_deposits %}<span class="absolute right-4 bg-red-500 text-white text-xs font-bold px-2 py-0.5 rounded-full animate-pulse">{{ pending_deposits }}</span>{% endif %}
+            </button>
+            <button data-tab="services" onclick="switchTab('services', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
+                <i class="fas fa-list-check w-5 text-center"></i> Services
+            </button>
             <button data-tab="tickets" onclick="switchTab('tickets', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800 relative">
                 <i class="fas fa-headset w-5 text-center"></i> Support Tickets
                 {% set open_t = tickets|selectattr("status", "equalto", "open")|list|length %}
@@ -60,6 +67,12 @@
             <button data-tab="vouchers" onclick="switchTab('vouchers', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
                 <i class="fas fa-ticket-alt w-5 text-center"></i> Promo Vouchers
             </button>
+            <button data-tab="coupons" onclick="switchTab('coupons', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
+                <i class="fas fa-percent w-5 text-center"></i> Coupons
+            </button>
+            <button data-tab="broadcasts" onclick="switchTab('broadcasts', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
+                <i class="fas fa-bullhorn w-5 text-center"></i> Broadcasts
+            </button>
             <button data-tab="logs" onclick="switchTab('logs', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
                 <i class="fas fa-terminal w-5 text-center text-green-400"></i> System Logs
             </button>
@@ -67,6 +80,9 @@
                 <i class="fas fa-bolt w-5 text-center text-yellow-400"></i> Pro Actions
             </button>
             
+            <button data-tab="security" onclick="switchTab('security', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
+                <i class="fas fa-shield-halved w-5 text-center"></i> Audit &amp; Security
+            </button>
             <div class="my-4 border-t border-slate-700/50"></div>
             
             <button data-tab="settings" onclick="switchTab('settings', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-sky-400 hover:bg-slate-800">
@@ -98,7 +114,7 @@
         </div>
         
         <section id="tab-dashboard" class="tab-content block space-y-6">
-            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-6">
                 <div class="glass-card relative overflow-hidden p-6 border-l-4 border-blue-500 hover:scale-[1.02] transition-transform">
                     <p class="text-slate-400 text-sm font-bold tracking-wider mb-1">TOTAL USERS</p>
                     <h3 class="text-3xl font-bold text-white">{{ u_count }}</h3>
@@ -120,6 +136,19 @@
                     <p class="text-xs text-amber-500/70 mt-1">Based on {{ s.get('profit_margin', 20) }}% Global Margin</p>
                     <i class="fas fa-chart-pie absolute top-6 right-6 text-3xl text-amber-500/20"></i>
                 </div>
+                <div class="glass-card relative overflow-hidden p-6 border-l-4 {% if provider_balance_low %}border-red-500{% else %}border-cyan-500{% endif %} hover:scale-[1.02] transition-transform">
+                    <p class="text-slate-400 text-sm font-bold tracking-wider mb-1">PROVIDER BALANCE</p>
+                    <h3 class="text-3xl font-bold {% if provider_balance_low %}text-red-400{% else %}text-cyan-400{% endif %}">{% if provider_balance is not none %}${{ "%.2f"|format(provider_balance) }}{% else %}N/A{% endif %}</h3>
+                    {% if provider_balance_low %}<p class="text-xs text-red-400 font-bold mt-1">⚠️ Low! Below ${{ low_balance_threshold }} — recharge provider</p>
+                    {% elif provider_balance is none %}<p class="text-xs text-slate-500 mt-1">Provider API unreachable</p>
+                    {% else %}<p class="text-xs text-slate-500 mt-1">1xPanel main provider</p>{% endif %}
+                    <i class="fas fa-server absolute top-6 right-6 text-3xl text-cyan-500/20"></i>
+                </div>
+            </div>
+
+            <div class="glass-card p-6 relative overflow-hidden">
+                <h3 class="text-xl font-bold mb-4 flex items-center gap-2"><i class="fas fa-chart-column text-sky-400"></i> Last 7 Days — Orders, Sales, Deposits, Profit</h3>
+                <div class="relative h-64"><canvas id="statsChart"></canvas></div>
             </div>
 
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -209,6 +238,7 @@
                                     {% endif %}
                                 </td>
                                 <td class="p-4 text-right space-x-2">
+                                    <button onclick="openUserDetail('{{ u._id }}')" class="bg-cyan-500/20 hover:bg-cyan-500/40 text-cyan-400 px-3 py-1.5 rounded transition" title="User Details"><i class="fas fa-eye"></i></button>
                                     <button onclick="openEditModal('{{ u._id }}', '{{ u.balance|default(0) }}', '{{ u.spent|default(0) }}', '{{ u.ref_earnings|default(0) }}', '{{ u.points|default(0) }}', '{{ u.custom_discount|default(0) }}', '{{ u.tier_override|default('') }}')" class="bg-sky-500/20 hover:bg-sky-500/40 text-sky-400 px-3 py-1.5 rounded transition" title="Edit User"><i class="fas fa-edit"></i></button>
                                     
                                     {% if u.banned %}
@@ -300,7 +330,18 @@
 
         <section id="tab-orders" class="tab-content hidden space-y-6">
             <div class="glass-card p-6">
-                <h2 class="text-2xl font-bold mb-6 flex items-center gap-2"><i class="fas fa-boxes text-purple-400"></i> Recent Orders (Top 100)</h2>
+                <h2 class="text-2xl font-bold mb-4 flex items-center gap-2"><i class="fas fa-boxes text-purple-400"></i> Orders</h2>
+                <form action="/#orders" method="GET" class="flex flex-col md:flex-row gap-3 mb-6">
+                    <input type="text" name="oq" value="{{ oq }}" placeholder="Search order ID / user ID / link..." class="flex-1 bg-slate-900 border border-slate-700 rounded-full px-4 py-2 text-white outline-none focus:border-purple-500 transition">
+                    <select name="ostatus" class="bg-slate-900 border border-slate-700 rounded-full px-4 py-2 text-white outline-none focus:border-purple-500">
+                        <option value="">All statuses</option>
+                        {% for st in ['pending','in progress','processing','completed','partial','canceled','refunded','fail'] %}
+                        <option value="{{ st }}" {% if ostatus == st %}selected{% endif %}>{{ st|title }}</option>
+                        {% endfor %}
+                    </select>
+                    <button type="submit" class="bg-purple-500 hover:bg-purple-400 text-slate-900 font-bold px-6 py-2 rounded-full transition">Search</button>
+                    {% if oq or ostatus %}<a href="/#orders" class="bg-slate-800 hover:bg-slate-700 text-white font-bold px-6 py-2 rounded-full transition text-center">Clear</a>{% endif %}
+                </form>
                 
                 <div class="overflow-x-auto rounded-lg border border-slate-700/50">
                     <table class="w-full text-left text-sm whitespace-nowrap">
@@ -341,6 +382,9 @@
                                 <td class="p-4 text-right space-x-1">
                                     {% if o.status not in ['canceled', 'refunded', 'fail'] and not o.is_shadow %}
                                     <a href="/refund_order/{{ o.oid }}" onclick="return confirm('Refund Order #{{ o.oid }} to user balance?')" class="bg-red-500/20 hover:bg-red-500/40 text-red-400 px-2 py-1 rounded text-xs transition border border-red-500/30">Force Refund</a>
+                                    <form action="/cancel_order_admin/{{ o.oid }}" method="post" class="inline" onsubmit="return confirm('Cancel Order #{{ o.oid }} at provider AND refund user?')">
+                                        <button class="bg-orange-500/20 hover:bg-orange-500/40 text-orange-400 px-2 py-1 rounded text-xs transition border border-orange-500/30">Cancel + Refund</button>
+                                    </form>
                                     {% endif %}
                                     <a href="/override_order/{{ o.oid }}/completed" class="bg-emerald-500/20 hover:bg-emerald-500/40 text-emerald-400 px-2 py-1 rounded text-xs transition border border-emerald-500/30">Set Complete</a>
                                     <a href="/delete_order/{{ o.oid }}" onclick="return confirm('Erase order record?')" class="text-slate-500 hover:text-red-500 ml-2 transition"><i class="fas fa-trash"></i></a>
@@ -757,6 +801,348 @@
             </form>
         </section>
 
+
+        <!-- ================= DEPOSITS ================= -->
+        <section id="tab-deposits" class="tab-content hidden space-y-6">
+            <div class="glass-card p-6">
+                <h2 class="text-2xl font-bold mb-6 flex items-center gap-2"><i class="fas fa-money-bill-wave text-emerald-400"></i> Deposits
+                    {% if pending_deposits %}<span class="bg-red-500 text-white text-xs font-bold px-2 py-0.5 rounded-full animate-pulse">{{ pending_deposits }} pending</span>{% endif %}
+                </h2>
+                <div class="overflow-x-auto rounded-lg border border-slate-700/50">
+                    <table class="w-full text-left text-sm whitespace-nowrap">
+                        <thead class="bg-slate-800 text-slate-300 font-bold"><tr>
+                            <th class="p-4 border-b border-slate-700">Date</th>
+                            <th class="p-4 border-b border-slate-700">User</th>
+                            <th class="p-4 border-b border-slate-700">Method / TrxID</th>
+                            <th class="p-4 border-b border-slate-700">Amount</th>
+                            <th class="p-4 border-b border-slate-700">Status</th>
+                            <th class="p-4 border-b border-slate-700 text-right">Action</th>
+                        </tr></thead>
+                        <tbody class="divide-y divide-slate-700/50">
+                            {% for d in deposits %}
+                            <tr class="hover:bg-slate-800/50 transition">
+                                <td class="p-4 text-slate-400">{{ d.date.strftime('%d %b %H:%M') if d.date and d.date.strftime is defined else (d.date or '-') }}</td>
+                                <td class="p-4 font-mono text-sky-400">{{ d.uid }}</td>
+                                <td class="p-4"><div class="font-bold text-slate-200">{{ d.method|default('Manual', true) }}</div><div class="text-xs text-slate-500 font-mono">{{ d.trx }}</div></td>
+                                <td class="p-4 font-bold text-emerald-400">${{ "%.2f"|format(d.amt|default(0, true)) }}</td>
+                                <td class="p-4">
+                                    {% if d.status == 'pending' %}<span class="bg-amber-500/20 text-amber-400 px-2 py-1 rounded text-xs font-bold">Pending</span>
+                                    {% elif d.status == 'approved' %}<span class="bg-emerald-500/20 text-emerald-400 px-2 py-1 rounded text-xs">Approved</span>
+                                    {% else %}<span class="bg-red-500/20 text-red-400 px-2 py-1 rounded text-xs">Rejected</span>{% endif %}
+                                </td>
+                                <td class="p-4 text-right">
+                                    {% if d.status == 'pending' %}
+                                    <form action="/deposit_decide/{{ d._id }}/approve" method="post" class="inline" onsubmit="return confirm('Approve ${{ '%.2f'|format(d.amt|default(0, true)) }} for user {{ d.uid }}? Balance will be credited.')">
+                                        <button class="bg-emerald-500/20 hover:bg-emerald-500/40 text-emerald-400 px-3 py-1.5 rounded text-xs font-bold border border-emerald-500/30">✅ Approve</button>
+                                    </form>
+                                    <form action="/deposit_decide/{{ d._id }}/reject" method="post" class="inline" onsubmit="return confirm('Reject this deposit?')">
+                                        <button class="bg-red-500/20 hover:bg-red-500/40 text-red-400 px-3 py-1.5 rounded text-xs font-bold border border-red-500/30">❌ Reject</button>
+                                    </form>
+                                    {% else %}<span class="text-slate-600 text-xs">—</span>{% endif %}
+                                </td>
+                            </tr>
+                            {% else %}
+                            <tr><td colspan="6" class="p-6 text-center text-slate-500">No manual deposit requests yet. New requests from the bot will appear here.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="glass-card p-6">
+                <h3 class="text-xl font-bold mb-4 flex items-center gap-2"><i class="fas fa-robot text-sky-400"></i> Auto Deposits (bKash/Nagad SMS)</h3>
+                <div class="overflow-x-auto rounded-lg border border-slate-700/50">
+                    <table class="w-full text-left text-sm whitespace-nowrap">
+                        <thead class="bg-slate-800 text-slate-300 font-bold"><tr>
+                            <th class="p-3 border-b border-slate-700">TrxID</th>
+                            <th class="p-3 border-b border-slate-700">Amount (Tk)</th>
+                            <th class="p-3 border-b border-slate-700">User</th>
+                            <th class="p-3 border-b border-slate-700">Status</th>
+                        </tr></thead>
+                        <tbody class="divide-y divide-slate-700/50">
+                            {% for t in auto_deposits %}
+                            <tr class="hover:bg-slate-800/50">
+                                <td class="p-3 font-mono text-slate-300">{{ t.trx }}</td>
+                                <td class="p-3 font-bold text-emerald-400">৳{{ t.amt }}</td>
+                                <td class="p-3 font-mono text-slate-400">{{ t.user|default('-', true) }}</td>
+                                <td class="p-3">{% if t.status == 'used' %}<span class="bg-emerald-500/20 text-emerald-400 px-2 py-1 rounded text-xs">Used / Credited</span>{% else %}<span class="bg-amber-500/20 text-amber-400 px-2 py-1 rounded text-xs">Unused</span>{% endif %}</td>
+                            </tr>
+                            {% else %}
+                            <tr><td colspan="4" class="p-6 text-center text-slate-500">No auto-deposit transactions recorded yet.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- ================= SERVICES ================= -->
+        <section id="tab-services" class="tab-content hidden space-y-6">
+            <div class="glass-card p-6">
+                <div class="flex flex-col md:flex-row justify-between items-center mb-2 gap-4">
+                    <h2 class="text-2xl font-bold flex items-center gap-2"><i class="fas fa-list-check text-cyan-400"></i> Service Manager</h2>
+                    <form action="/#services" method="GET" class="relative w-full md:w-72">
+                        <input type="text" name="sq" value="{{ sq }}" placeholder="Search service name / ID / category..." class="w-full bg-slate-900 border border-slate-700 rounded-full px-4 py-2 pl-10 text-white outline-none focus:border-cyan-500 transition">
+                        <i class="fas fa-search absolute left-4 top-3 text-slate-500"></i>
+                        <button type="submit" class="hidden"></button>
+                    </form>
+                </div>
+                <p class="text-slate-400 text-sm mb-6">Total services: <b class="text-white">{{ services_total }}</b> · Disabled: <b class="text-red-400">{{ services_disabled_count }}</b> · Showing {{ panel_services|length }} (search to find a service). Disabled services disappear from the bot. Per-service margin % overrides the global margin for that service only; empty = global.</p>
+                <div class="overflow-x-auto rounded-lg border border-slate-700/50">
+                    <table class="w-full text-left text-sm whitespace-nowrap">
+                        <thead class="bg-slate-800 text-slate-300 font-bold"><tr>
+                            <th class="p-4 border-b border-slate-700">ID</th>
+                            <th class="p-4 border-b border-slate-700">Service</th>
+                            <th class="p-4 border-b border-slate-700">Provider Rate / Sell Rate</th>
+                            <th class="p-4 border-b border-slate-700">Margin % Override</th>
+                            <th class="p-4 border-b border-slate-700 text-right">On / Off</th>
+                        </tr></thead>
+                        <tbody class="divide-y divide-slate-700/50">
+                            {% for srv in panel_services %}
+                            <tr class="hover:bg-slate-800/50 transition {% if srv._disabled %}opacity-50{% endif %}">
+                                <td class="p-4 font-mono font-bold text-sky-400">{{ srv.service }}</td>
+                                <td class="p-4"><div class="font-bold text-slate-200 whitespace-normal min-w-[220px] max-w-[420px]">{{ srv.name }}</div><div class="text-xs text-slate-500">{{ srv.category|default('', true) }} · Min {{ srv.min }} / Max {{ srv.max }}</div></td>
+                                <td class="p-4"><div class="text-slate-400 font-mono">${{ srv.rate }}</div><div class="text-emerald-400 font-mono font-bold">${{ srv._sell_rate }}</div></td>
+                                <td class="p-4">
+                                    <form action="/service_margin/{{ srv.service }}" method="post" class="flex gap-1">
+                                        <input type="hidden" name="sq" value="{{ sq }}">
+                                        <input type="number" step="0.1" min="0" name="margin" value="{{ srv._margin if srv._margin is not none else '' }}" placeholder="global" class="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-white outline-none focus:border-cyan-500">
+                                        <button class="bg-cyan-500/20 hover:bg-cyan-500/40 text-cyan-400 px-2 py-1.5 rounded text-xs font-bold border border-cyan-500/30">Save</button>
+                                    </form>
+                                </td>
+                                <td class="p-4 text-right">
+                                    <form action="/service_toggle/{{ srv.service }}" method="post" class="inline" onsubmit="return confirm('{% if srv._disabled %}Enable{% else %}Disable{% endif %} service {{ srv.service }} in the bot?')">
+                                        <input type="hidden" name="sq" value="{{ sq }}">
+                                        {% if srv._disabled %}
+                                        <button class="bg-emerald-500/20 hover:bg-emerald-500/40 text-emerald-400 px-3 py-1.5 rounded text-xs font-bold border border-emerald-500/30">▶ Enable</button>
+                                        {% else %}
+                                        <button class="bg-red-500/20 hover:bg-red-500/40 text-red-400 px-3 py-1.5 rounded text-xs font-bold border border-red-500/30">⏸ Disable</button>
+                                        {% endif %}
+                                    </form>
+                                </td>
+                            </tr>
+                            {% else %}
+                            <tr><td colspan="5" class="p-6 text-center text-slate-500">No services found{% if sq %} for "{{ sq }}"{% endif %}.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- ================= COUPONS ================= -->
+        <section id="tab-coupons" class="tab-content hidden space-y-6">
+            <div class="glass-card p-6">
+                <h2 class="text-2xl font-bold mb-6 flex items-center gap-2"><i class="fas fa-percent text-fuchsia-400"></i> Coupon Manager</h2>
+                <form action="/create_coupon" method="post" class="bg-slate-800 p-5 rounded-lg border border-slate-700 mb-8 grid grid-cols-2 md:grid-cols-5 gap-4 items-end">
+                    <div><label class="block text-sm font-bold text-slate-400 mb-2">Code</label>
+                        <input type="text" name="code" placeholder="EID50" required class="w-full bg-slate-900 border border-slate-700 rounded px-4 py-2 text-white outline-none focus:border-fuchsia-500 uppercase font-mono"></div>
+                    <div><label class="block text-sm font-bold text-slate-400 mb-2">Discount %</label>
+                        <input type="number" step="0.1" min="1" max="100" name="pct" placeholder="10" required class="w-full bg-slate-900 border border-slate-700 rounded px-4 py-2 text-white outline-none focus:border-fuchsia-500"></div>
+                    <div><label class="block text-sm font-bold text-slate-400 mb-2">Expiry (days)</label>
+                        <input type="number" min="1" name="days" value="30" required class="w-full bg-slate-900 border border-slate-700 rounded px-4 py-2 text-white outline-none focus:border-fuchsia-500"></div>
+                    <div><label class="block text-sm font-bold text-slate-400 mb-2">Max Uses</label>
+                        <input type="number" min="1" name="limit" value="100" required class="w-full bg-slate-900 border border-slate-700 rounded px-4 py-2 text-white outline-none focus:border-fuchsia-500"></div>
+                    <button type="submit" class="col-span-2 md:col-span-1 bg-fuchsia-500 hover:bg-fuchsia-400 text-slate-900 font-bold py-2 px-6 rounded transition whitespace-nowrap">Create Coupon</button>
+                </form>
+                <div class="overflow-x-auto rounded-lg border border-slate-700/50">
+                    <table class="w-full text-left text-sm whitespace-nowrap">
+                        <thead class="bg-slate-800 text-slate-300 font-bold"><tr>
+                            <th class="p-4 border-b border-slate-700">Code</th>
+                            <th class="p-4 border-b border-slate-700">Discount</th>
+                            <th class="p-4 border-b border-slate-700">Used / Limit</th>
+                            <th class="p-4 border-b border-slate-700">Expires</th>
+                            <th class="p-4 border-b border-slate-700">Status</th>
+                            <th class="p-4 border-b border-slate-700 text-right">Action</th>
+                        </tr></thead>
+                        <tbody class="divide-y divide-slate-700/50">
+                            {% for c in coupons %}
+                            <tr class="hover:bg-slate-800/50 transition">
+                                <td class="p-4 font-mono font-bold text-fuchsia-400">{{ c.code }}</td>
+                                <td class="p-4 font-bold">{{ c.pct }}%</td>
+                                <td class="p-4 text-slate-300">{{ c.used_by|default([], true)|length }} / {{ c.limit|default(0, true) }}</td>
+                                <td class="p-4 text-slate-400">{{ c.expires.strftime('%d %b %Y') if c.expires and c.expires.strftime is defined else (c.expires or '-') }}</td>
+                                <td class="p-4">{% if c.disabled %}<span class="bg-red-500/20 text-red-400 px-2 py-1 rounded text-xs">Disabled</span>{% else %}<span class="bg-emerald-500/20 text-emerald-400 px-2 py-1 rounded text-xs">Active</span>{% endif %}</td>
+                                <td class="p-4 text-right space-x-1">
+                                    {% if not c.disabled %}
+                                    <form action="/coupon_disable/{{ c.code }}" method="post" class="inline" onsubmit="return confirm('Disable coupon {{ c.code }}?')">
+                                        <button class="bg-amber-500/20 hover:bg-amber-500/40 text-amber-400 px-2 py-1 rounded text-xs border border-amber-500/30">Disable</button>
+                                    </form>
+                                    {% endif %}
+                                    <form action="/coupon_delete/{{ c.code }}" method="post" class="inline" onsubmit="return confirm('Delete coupon {{ c.code }} permanently?')">
+                                        <button class="bg-red-500/20 hover:bg-red-500/40 text-red-400 px-2 py-1 rounded text-xs border border-red-500/30">Delete</button>
+                                    </form>
+                                </td>
+                            </tr>
+                            {% else %}
+                            <tr><td colspan="6" class="p-6 text-center text-slate-500">No coupons yet. Create one above — users redeem with /coupon CODE in the bot.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- ================= BROADCASTS ================= -->
+        <section id="tab-broadcasts" class="tab-content hidden space-y-6">
+            <div class="glass-card p-6">
+                <h2 class="text-2xl font-bold mb-6 flex items-center gap-2"><i class="fas fa-bullhorn text-sky-400"></i> Broadcasts</h2>
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+                    <form action="/send_broadcast_buttons" method="post" class="bg-slate-800 p-5 rounded-lg border border-slate-700 space-y-3">
+                        <h3 class="font-bold text-white"><i class="fas fa-paper-plane text-sky-400 mr-1"></i> Send Now (with optional button)</h3>
+                        <textarea name="msg" rows="3" required placeholder="Message to all users (Markdown supported)" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-3 text-white outline-none focus:border-sky-500 resize-none"></textarea>
+                        <div class="grid grid-cols-2 gap-3">
+                            <input type="text" name="btn_text" placeholder="Button text (optional)" class="bg-slate-900 border border-slate-700 rounded px-3 py-2 text-white outline-none focus:border-sky-500">
+                            <input type="url" name="btn_url" placeholder="Button URL (optional)" class="bg-slate-900 border border-slate-700 rounded px-3 py-2 text-white outline-none focus:border-sky-500">
+                        </div>
+                        <button type="submit" onclick="return confirm('Send this broadcast to ALL users now?')" class="w-full bg-sky-500 hover:bg-sky-400 text-slate-900 font-bold py-2.5 rounded transition">Send to All Users</button>
+                    </form>
+                    <form action="/broadcast_schedule" method="post" class="bg-slate-800 p-5 rounded-lg border border-slate-700 space-y-3">
+                        <h3 class="font-bold text-white"><i class="fas fa-clock text-amber-400 mr-1"></i> Schedule Broadcast</h3>
+                        <textarea name="msg" rows="3" required placeholder="Message to send later (Markdown supported)" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-3 text-white outline-none focus:border-amber-500 resize-none"></textarea>
+                        <div class="grid grid-cols-2 gap-3">
+                            <input type="datetime-local" name="scheduled_for" required class="bg-slate-900 border border-slate-700 rounded px-3 py-2 text-white outline-none focus:border-amber-500">
+                            <select name="audience" class="bg-slate-900 border border-slate-700 rounded px-3 py-2 text-white outline-none focus:border-amber-500">
+                                <option value="all">All users</option>
+                                <option value="spenders">Spenders only (VIP)</option>
+                            </select>
+                        </div>
+                        <button type="submit" class="w-full bg-amber-500 hover:bg-amber-400 text-slate-900 font-bold py-2.5 rounded transition">Schedule</button>
+                    </form>
+                </div>
+                <h3 class="text-lg font-bold mb-3">History &amp; Scheduled</h3>
+                <div class="overflow-x-auto rounded-lg border border-slate-700/50">
+                    <table class="w-full text-left text-sm whitespace-nowrap">
+                        <thead class="bg-slate-800 text-slate-300 font-bold"><tr>
+                            <th class="p-4 border-b border-slate-700">Time</th>
+                            <th class="p-4 border-b border-slate-700">Message</th>
+                            <th class="p-4 border-b border-slate-700">Audience</th>
+                            <th class="p-4 border-b border-slate-700">Recipients</th>
+                            <th class="p-4 border-b border-slate-700">Status</th>
+                            <th class="p-4 border-b border-slate-700 text-right">Action</th>
+                        </tr></thead>
+                        <tbody class="divide-y divide-slate-700/50">
+                            {% for b in broadcasts %}
+                            <tr class="hover:bg-slate-800/50 transition">
+                                <td class="p-4 text-slate-400">{{ (b.sent_at or b.scheduled_for or b.created).strftime('%d %b %H:%M') if (b.sent_at or b.scheduled_for or b.created) and (b.sent_at or b.scheduled_for or b.created).strftime is defined else '-' }}</td>
+                                <td class="p-4 text-slate-200 whitespace-normal min-w-[200px] max-w-[380px] break-words">{{ b.msg|truncate(140) }}</td>
+                                <td class="p-4 text-slate-400">{{ 'Spenders' if b.audience == 'spenders' else 'All users' }}</td>
+                                <td class="p-4 font-bold text-sky-400">{{ b.recipients if b.recipients is not none else '-' }}</td>
+                                <td class="p-4">
+                                    {% if b.status == 'sent' %}<span class="bg-emerald-500/20 text-emerald-400 px-2 py-1 rounded text-xs">Sent</span>
+                                    {% elif b.status == 'scheduled' %}<span class="bg-amber-500/20 text-amber-400 px-2 py-1 rounded text-xs">Scheduled</span>
+                                    {% elif b.status == 'cancelled' %}<span class="bg-red-500/20 text-red-400 px-2 py-1 rounded text-xs">Cancelled</span>
+                                    {% else %}<span class="bg-slate-700 text-slate-300 px-2 py-1 rounded text-xs">{{ b.status }}</span>{% endif %}
+                                </td>
+                                <td class="p-4 text-right">
+                                    {% if b.status == 'scheduled' %}
+                                    <form action="/broadcast_cancel/{{ b._id }}" method="post" class="inline" onsubmit="return confirm('Cancel this scheduled broadcast?')">
+                                        <button class="bg-red-500/20 hover:bg-red-500/40 text-red-400 px-2 py-1 rounded text-xs border border-red-500/30">Cancel</button>
+                                    </form>
+                                    {% else %}<span class="text-slate-600 text-xs">—</span>{% endif %}
+                                </td>
+                            </tr>
+                            {% else %}
+                            <tr><td colspan="6" class="p-6 text-center text-slate-500">No broadcasts yet.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- ================= AUDIT & SECURITY ================= -->
+        <section id="tab-security" class="tab-content hidden space-y-6">
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div class="glass-card p-6 border-l-4 {% if s.get('maintenance') %}border-red-500{% else %}border-emerald-500{% endif %}">
+                    <h3 class="text-xl font-bold mb-3 flex items-center gap-2"><i class="fas fa-tools text-amber-400"></i> Maintenance Mode
+                        {% if s.get('maintenance') %}<span class="bg-red-500 text-white text-xs font-bold px-2 py-0.5 rounded-full">ON — bot blocked for users</span>
+                        {% else %}<span class="bg-emerald-500/20 text-emerald-400 text-xs font-bold px-2 py-0.5 rounded-full">OFF</span>{% endif %}
+                    </h3>
+                    <form action="/maintenance_toggle" method="post" class="space-y-3">
+                        <input type="text" name="maintenance_msg" value="{{ s.get('maintenance_msg', 'Bot is currently upgrading.') }}" placeholder="Message users will see" class="w-full bg-slate-900 border border-slate-700 rounded px-4 py-2.5 text-white outline-none focus:border-amber-500">
+                        <div class="flex gap-3">
+                            <button name="maintenance" value="on" onclick="return confirm('Turn maintenance ON? Users will be blocked from the bot.')" class="flex-1 bg-red-500 hover:bg-red-400 text-white font-bold py-2.5 rounded transition">Turn ON</button>
+                            <button name="maintenance" value="off" class="flex-1 bg-emerald-500 hover:bg-emerald-400 text-slate-900 font-bold py-2.5 rounded transition">Turn OFF</button>
+                        </div>
+                    </form>
+                </div>
+                <div class="glass-card p-6 border-l-4 border-sky-500">
+                    <h3 class="text-xl font-bold mb-3 flex items-center gap-2"><i class="fas fa-shield-halved text-sky-400"></i> Security</h3>
+                    <div class="space-y-2 text-sm">
+                        <p class="text-slate-300">Admin 2FA (Telegram OTP):
+                            {% if admin_2fa_on %}<span class="bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded text-xs font-bold">ENABLED</span>
+                            {% else %}<span class="bg-amber-500/20 text-amber-400 px-2 py-0.5 rounded text-xs font-bold">DISABLED</span>
+                            <span class="text-slate-500">— set env <code class="text-sky-400">ADMIN_2FA=1</code> in Render to enable; a code is then sent to your Telegram after password login.</span>{% endif %}
+                        </p>
+                        <p class="text-slate-300">Failed logins: <b class="text-red-400">{{ failed_logins_24h }}</b> in last 24h · <b class="text-red-400">{{ failed_logins }}</b> total</p>
+                    </div>
+                    <a href="/backup_download" class="mt-4 w-full inline-block text-center bg-sky-500 hover:bg-sky-400 text-slate-900 font-bold py-2.5 px-4 rounded-lg transition">
+                        <i class="fas fa-download mr-1"></i> Download Database Backup (JSON)
+                    </a>
+                    <p class="text-xs text-slate-500 mt-2">Generates a fresh backup of all collections and downloads it. Keep it private — it contains user data.</p>
+                </div>
+            </div>
+            <div class="glass-card p-6">
+                <h3 class="text-xl font-bold mb-4 flex items-center gap-2"><i class="fas fa-key text-amber-400"></i> Admin Login History</h3>
+                <div class="overflow-x-auto rounded-lg border border-slate-700/50 max-h-72 overflow-y-auto">
+                    <table class="w-full text-left text-sm whitespace-nowrap">
+                        <thead class="bg-slate-800 text-slate-300 font-bold"><tr>
+                            <th class="p-3 border-b border-slate-700">Time</th>
+                            <th class="p-3 border-b border-slate-700">IP</th>
+                            <th class="p-3 border-b border-slate-700">Result</th>
+                        </tr></thead>
+                        <tbody class="divide-y divide-slate-700/50">
+                            {% for l in admin_logins %}
+                            <tr class="hover:bg-slate-800/50">
+                                <td class="p-3 text-slate-400">{{ l.date.strftime('%d %b %Y %H:%M') if l.date and l.date.strftime is defined else (l.date or '-') }}</td>
+                                <td class="p-3 font-mono text-slate-300">{{ l.ip }}</td>
+                                <td class="p-3">{% if l.ok %}<span class="bg-emerald-500/20 text-emerald-400 px-2 py-1 rounded text-xs">Success</span>{% else %}<span class="bg-red-500/20 text-red-400 px-2 py-1 rounded text-xs font-bold">Failed</span>{% endif %}</td>
+                            </tr>
+                            {% else %}
+                            <tr><td colspan="3" class="p-6 text-center text-slate-500">No login attempts recorded yet.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="glass-card p-6">
+                <h3 class="text-xl font-bold mb-4 flex items-center gap-2"><i class="fas fa-clipboard-list text-purple-400"></i> Audit Log (latest 100 admin actions)</h3>
+                <div class="overflow-x-auto rounded-lg border border-slate-700/50 max-h-96 overflow-y-auto">
+                    <table class="w-full text-left text-sm whitespace-nowrap">
+                        <thead class="bg-slate-800 text-slate-300 font-bold"><tr>
+                            <th class="p-3 border-b border-slate-700">Time</th>
+                            <th class="p-3 border-b border-slate-700">Action</th>
+                            <th class="p-3 border-b border-slate-700">Details</th>
+                            <th class="p-3 border-b border-slate-700">IP</th>
+                        </tr></thead>
+                        <tbody class="divide-y divide-slate-700/50">
+                            {% for a in audit_logs %}
+                            <tr class="hover:bg-slate-800/50">
+                                <td class="p-3 text-slate-400">{{ a.date.strftime('%d %b %H:%M') if a.date and a.date.strftime is defined else (a.date or '-') }}</td>
+                                <td class="p-3 font-bold text-purple-400">{{ a.action }}</td>
+                                <td class="p-3 text-slate-300 whitespace-normal min-w-[220px] max-w-[480px] break-words">{{ a.details }}</td>
+                                <td class="p-3 font-mono text-slate-500">{{ a.ip }}</td>
+                            </tr>
+                            {% else %}
+                            <tr><td colspan="4" class="p-6 text-center text-slate-500">No admin actions recorded yet.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- User detail modal -->
+        <div id="userDetailModal" class="fixed inset-0 bg-black/80 backdrop-blur-sm hidden items-center justify-center z-50 p-4">
+            <div class="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto shadow-2xl">
+                <div class="p-5 border-b border-slate-800 flex justify-between items-center bg-slate-800/50 sticky top-0">
+                    <h3 class="text-xl font-bold flex items-center gap-2"><i class="fas fa-user text-sky-400"></i> User <span id="ud_uid" class="text-sky-400 font-mono"></span></h3>
+                    <button onclick="closeUserDetail()" class="text-slate-400 hover:text-white transition"><i class="fas fa-times text-xl"></i></button>
+                </div>
+                <div id="ud_body" class="p-6 text-sm text-slate-300">Loading…</div>
+            </div>
+        </div>
+
     </main>
 
     <script>
@@ -784,6 +1170,68 @@
             const tab = (location.hash || '').replace('#', '');
             if (tab && document.getElementById('tab-' + tab)) switchTab(tab);
         })();
+
+        // 7-day stats chart
+        (function () {
+            const el = document.getElementById('statsChart');
+            if (!el || typeof Chart === 'undefined') return;
+            const d = {{ chart_json|safe }};
+            new Chart(el, {
+                data: { labels: d.labels, datasets: [
+                    { type: 'bar', label: 'Orders', data: d.orders, backgroundColor: 'rgba(56,189,248,0.5)', yAxisID: 'y1' },
+                    { type: 'line', label: 'Sales $', data: d.sales, borderColor: '#c084fc', backgroundColor: '#c084fc', tension: 0.3 },
+                    { type: 'line', label: 'Deposits $', data: d.deposits, borderColor: '#34d399', backgroundColor: '#34d399', tension: 0.3 },
+                    { type: 'line', label: 'Est. Profit $', data: d.profit, borderColor: '#fbbf24', backgroundColor: '#fbbf24', tension: 0.3 }
+                ]},
+                options: { responsive: true, maintainAspectRatio: false,
+                    plugins: { legend: { labels: { color: '#cbd5e1' } } },
+                    scales: {
+                        x: { ticks: { color: '#94a3b8' }, grid: { color: 'rgba(148,163,184,0.1)' } },
+                        y: { ticks: { color: '#94a3b8' }, grid: { color: 'rgba(148,163,184,0.1)' }, title: { display: true, text: '$', color: '#94a3b8' } },
+                        y1: { position: 'right', ticks: { color: '#38bdf8', precision: 0 }, grid: { drawOnChartArea: false }, title: { display: true, text: 'Orders', color: '#38bdf8' } }
+                    } }
+            });
+        })();
+
+        // User detail modal
+        function escHtml(x) { return String(x == null ? '' : x).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+        function openUserDetail(uid) {
+            document.getElementById('ud_uid').innerText = uid;
+            document.getElementById('ud_body').innerHTML = 'Loading…';
+            const m = document.getElementById('userDetailModal');
+            m.classList.remove('hidden'); m.classList.add('flex');
+            fetch('/user_detail/' + uid).then(r => r.json()).then(d => {
+                if (d.error) { document.getElementById('ud_body').innerHTML = '<p class="text-red-400">' + escHtml(d.error) + '</p>'; return; }
+                const u = d.user;
+                let h = '<div class="grid grid-cols-2 md:grid-cols-3 gap-3 mb-5">'
+                    + '<div class="bg-slate-800 rounded-lg p-3"><div class="text-xs text-slate-500">Name</div><div class="font-bold text-white break-words">' + escHtml(u.name || 'Unknown') + '</div></div>'
+                    + '<div class="bg-slate-800 rounded-lg p-3"><div class="text-xs text-slate-500">Balance</div><div class="font-bold text-emerald-400">$' + Number(u.balance || 0).toFixed(3) + '</div></div>'
+                    + '<div class="bg-slate-800 rounded-lg p-3"><div class="text-xs text-slate-500">Total Spent</div><div class="font-bold text-purple-400">$' + Number(u.spent || 0).toFixed(2) + '</div></div>'
+                    + '<div class="bg-slate-800 rounded-lg p-3"><div class="text-xs text-slate-500">Referrals</div><div class="font-bold text-sky-400">' + d.ref_count + ' (earned $' + Number(u.ref_earnings || 0).toFixed(3) + ')</div></div>'
+                    + '<div class="bg-slate-800 rounded-lg p-3"><div class="text-xs text-slate-500">Joined</div><div class="font-bold text-white">' + escHtml(u.joined || 'N/A') + '</div></div>'
+                    + '<div class="bg-slate-800 rounded-lg p-3"><div class="text-xs text-slate-500">Status</div><div class="font-bold ' + (u.banned ? 'text-red-400' : 'text-emerald-400') + '">' + (u.banned ? 'Banned' : (u.shadow_banned ? 'Shadow-banned' : 'Active')) + '</div></div>'
+                    + '</div>';
+                h += '<h4 class="font-bold text-white mb-2">Recent Orders (' + d.orders.length + ')</h4>';
+                h += d.orders.length ? '<div class="overflow-x-auto mb-5"><table class="w-full text-left whitespace-nowrap"><thead class="text-slate-500"><tr><th class="p-2">Order</th><th class="p-2">Service</th><th class="p-2">Qty</th><th class="p-2">Cost</th><th class="p-2">Status</th><th class="p-2">Date</th></tr></thead><tbody>'
+                    + d.orders.map(o => '<tr class="border-t border-slate-800"><td class="p-2 font-mono text-sky-400">#' + escHtml(o.oid) + '</td><td class="p-2">' + escHtml(o.sid) + '</td><td class="p-2">' + escHtml(o.qty || '-') + '</td><td class="p-2">$' + Number(o.cost || 0).toFixed(3) + '</td><td class="p-2">' + escHtml(o.status || 'pending') + '</td><td class="p-2 text-slate-500">' + escHtml(o.date || '-') + '</td></tr>').join('')
+                    + '</tbody></table></div>' : '<p class="text-slate-500 mb-5">No orders yet.</p>';
+                h += '<h4 class="font-bold text-white mb-2">Recent Deposits (' + d.deposits.length + ')</h4>';
+                h += d.deposits.length ? '<div class="overflow-x-auto mb-5"><table class="w-full text-left whitespace-nowrap"><thead class="text-slate-500"><tr><th class="p-2">Amount</th><th class="p-2">Method</th><th class="p-2">TrxID</th><th class="p-2">Status</th><th class="p-2">Date</th></tr></thead><tbody>'
+                    + d.deposits.map(x => '<tr class="border-t border-slate-800"><td class="p-2 text-emerald-400 font-bold">$' + Number(x.amt || 0).toFixed(2) + '</td><td class="p-2">' + escHtml(x.method || '-') + '</td><td class="p-2 font-mono">' + escHtml(x.trx || '-') + '</td><td class="p-2">' + escHtml(x.status) + '</td><td class="p-2 text-slate-500">' + escHtml(x.date || '-') + '</td></tr>').join('')
+                    + '</tbody></table></div>' : '<p class="text-slate-500 mb-5">No deposit requests recorded.</p>';
+                h += '<div class="flex gap-3">'
+                    + (u.banned
+                        ? '<a href="/unban_user/' + uid + '" class="flex-1 text-center bg-emerald-500 hover:bg-emerald-400 text-slate-900 font-bold py-2.5 rounded transition">Unban User</a>'
+                        : '<a href="/ban_user/' + uid + '" onclick="return confirm(\'Ban user ' + uid + '?\')" class="flex-1 text-center bg-red-500 hover:bg-red-400 text-white font-bold py-2.5 rounded transition">Ban User</a>')
+                    + '<button onclick="closeUserDetail()" class="flex-1 bg-slate-800 hover:bg-slate-700 text-white font-bold py-2.5 rounded transition">Close</button></div>'
+                    + '<p class="text-xs text-slate-500 mt-3">Balance adjust: use the ✏️ edit button in Manage Users.</p>';
+                document.getElementById('ud_body').innerHTML = h;
+            }).catch(e => { document.getElementById('ud_body').innerHTML = '<p class="text-red-400">Failed to load user details.</p>'; });
+        }
+        function closeUserDetail() {
+            const m = document.getElementById('userDetailModal');
+            m.classList.add('hidden'); m.classList.remove('flex');
+        }
 
         // Modal Functions
         function openEditModal(uid, bal, spent, ref, points, discount, tier) {

@@ -132,7 +132,7 @@ def create_coupon(code, pct, days=30, limit=100):
 def redeem_coupon(uid, code):
     now = datetime.now()
     c = coupons_col.find_one_and_update(
-        {'code': code.upper(), 'expires': {'$gt': now},
+        {'code': code.upper(), 'expires': {'$gt': now}, 'disabled': {'$ne': True},
          'used_by': {'$nin': [uid]},
          '$expr': {'$lt': [{'$size': '$used_by'}, '$limit']}},
         {'$push': {'used_by': uid}})
@@ -746,7 +746,7 @@ def cmd_calc(message):
         return bot.send_message(uid, '❌ Service not found. Check the service ID.')
     u = utils.get_cached_user(uid) or {}
     rate = utils.calculate_price(srv.get('rate', 0), u.get('spent', 0),
-                                 effective_discount(u))
+                                 effective_discount(u), sid=srv.get('service'))
     qty = int(parts[2]); cost = rate * qty / 1000
     try:
         mn, mx = int(srv.get('min', 0)), int(srv.get('max', 9999999))
@@ -807,7 +807,7 @@ def cmd_mass_order(message):
             return bot.send_message(uid, f"❌ Service {r['sid']}: " +
                                     quantity_help(mn, mx, qty=r['qty']))
         rate = utils.calculate_price(srv.get('rate', 0), u.get('spent', 0),
-                                     effective_discount(u))
+                                     effective_discount(u), sid=srv.get('service'))
         r['cost'] = rate * r['qty'] / 1000; total += r['cost']; priced.append(r)
     _mass_drafts[uid] = {'rows': priced, 'total': total, 'ts': time.time()}
     mk = types.InlineKeyboardMarkup()
@@ -875,7 +875,13 @@ def register_routes(app):
                       request.form.get('days', 30), request.form.get('limit', 100))
         announce_coupon(request.form.get('code', ''), request.form.get('pct', 0),
                         request.form.get('days', 30))
-        return redirect(url_for('index'))
+        try:
+            import admin_panel
+            admin_panel.audit('coupon_create',
+                              f"code={request.form.get('code', '').upper()} pct={request.form.get('pct', 0)}",
+                              request.remote_addr)
+        except Exception: pass
+        return redirect(url_for('index') + '#coupons')
 
     @app.route('/send_broadcast_buttons', methods=['POST'])
     def broadcast_buttons():
@@ -887,12 +893,24 @@ def register_routes(app):
             if btn_text and btn_url:
                 mk = types.InlineKeyboardMarkup()
                 mk.add(types.InlineKeyboardButton(btn_text, url=btn_url))
+            sent = 0
             for u in users_col.find({'is_fake': {'$ne': True}}):
                 try:
                     bot.send_message(u['_id'], f'📢 **BROADCAST**\n━━━━━━━━━━━━\n{msg}',
                                      reply_markup=mk, parse_mode='Markdown')
+                    sent += 1
                     time.sleep(0.05)
                 except Exception: pass
+            try:
+                import admin_panel
+                admin_panel.log_broadcast(msg, recipients=sent,
+                                          btn_text=btn_text, btn_url=btn_url)
+            except Exception: pass
+        try:
+            import admin_panel
+            admin_panel.audit('broadcast_buttons', f'msg={msg[:120]}',
+                              request.remote_addr)
+        except Exception: pass
         threading.Thread(target=task, daemon=True).start()
         return redirect(url_for('index'))
 

@@ -219,7 +219,7 @@ def show_best_choices(call):
     for tsid in best_sids[start_idx:end_idx]:
         srv = next((x for x in services if str(x.get('service', '')) == str(tsid).strip()), None)
         if srv:
-            rate = calculate_price(srv.get('rate', 0.0), user.get('spent', 0), __import__('features').effective_discount(user))
+            rate = calculate_price(srv.get('rate', 0.0), user.get('spent', 0), __import__('features').effective_discount(user), sid=srv.get('service'))
             markup.add(types.InlineKeyboardButton(f"ID:{srv.get('service', '0')} | {fmt_curr(rate, curr)} | {clean_service_name(srv.get('name'))}", callback_data=f"INFO|{tsid}"))
             
     nav = []
@@ -288,7 +288,7 @@ def list_servs(call):
     filtered = [s for s in services if str(s.get('category', 'Other')) == cat_name and str(s.get('service', '0')) not in hidden]
     
     if filter_type == "price_asc":
-        filtered.sort(key=lambda x: calculate_price(x.get('rate', 0.0), user.get('spent',0), __import__('features').effective_discount(user)))
+        filtered.sort(key=lambda x: calculate_price(x.get('rate', 0.0), user.get('spent',0), __import__('features').effective_discount(user), sid=x.get('service')))
     elif filter_type == "fast":
         filtered = [x for x in filtered if any(kw in str(x.get('name', '')).lower() for kw in ['instant', 'fast', '⚡'])]
     elif filter_type == "guarantee":
@@ -308,7 +308,7 @@ def list_servs(call):
         markup.add(types.InlineKeyboardButton("❌ No services found for this filter.", callback_data="dummy"))
     else:
         for s in filtered[start_idx:end_idx]:
-            rate = calculate_price(s.get('rate', 0.0), user.get('spent',0), __import__('features').effective_discount(user))
+            rate = calculate_price(s.get('rate', 0.0), user.get('spent',0), __import__('features').effective_discount(user), sid=s.get('service'))
             markup.add(types.InlineKeyboardButton(f"ID:{s.get('service', '0')} | {fmt_curr(rate, curr)} | {clean_service_name(s.get('name'))}", callback_data=f"INFO|{s.get('service', '0')}"))
     
     nav = []
@@ -338,7 +338,7 @@ def info_card(call):
     
     user = get_cached_user(call.message.chat.id) or {}
     curr = user.get("currency", "BDT")
-    rate = calculate_price(s.get('rate', 0.0), user.get('spent',0), __import__('features').effective_discount(user))
+    rate = calculate_price(s.get('rate', 0.0), user.get('spent',0), __import__('features').effective_discount(user), sid=s.get('service'))
     avg_time = s.get('time', 'Instant - 24h') if s.get('time') else 'Instant - 24h'
 
     safe_name = escape_md(clean_service_name(s.get('name')))
@@ -1035,7 +1035,7 @@ def universal_router(message):
             
             bulk_draft = []
             total_cost = 0.0
-            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u))
+            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u), sid=s.get('service'))
             cost_per_order = (rate / 1000) * qty
             
             preview_text = "✅ **Auto Generated Bulk Orders:**\n```text\n"
@@ -1112,6 +1112,11 @@ def universal_router(message):
         else:
             tid = escape_md(text)
             amt = session_data.get("temp_dep_amt", 0.0)
+            try:
+                import admin_panel
+                admin_panel.record_deposit_request(
+                    uid, amt, session_data.get('temp_dep_method', 'Manual'), text)
+            except Exception: pass
             clear_user_session(uid)
             
             bot.send_message(uid, "✅ **Request Submitted!**\nAdmin will verify your TrxID shortly.", parse_mode="Markdown")
@@ -1179,7 +1184,7 @@ def universal_router(message):
             try:
                 _mn, _mx = int(_srv.get('min', 0)), int(_srv.get('max', 9999999))
                 _rate = calculate_price(_srv.get('rate', 0.0), u.get('spent', 0),
-                                        _feat.effective_discount(u))
+                                        _feat.effective_discount(u), sid=_srv.get('service'))
                 _qmsg += "\n" + _feat.quantity_help(_mn, _mx, _rate)
             except Exception: pass
         return bot.send_message(uid, _qmsg, parse_mode="Markdown")
@@ -1202,7 +1207,7 @@ def universal_router(message):
             
             if qty < min_q or qty > max_q:
                 _rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0),
-                                        __import__('features').effective_discount(u))
+                                        __import__('features').effective_discount(u), sid=s.get('service'))
                 return bot.send_message(uid, "❌ **QUANTITY OUT OF RANGE!**\n" +
                     __import__('features').quantity_help(min_q, max_q, _rate, qty),
                     parse_mode="Markdown")
@@ -1211,7 +1216,7 @@ def universal_router(message):
                 update_user_session(uid, {"step": "awaiting_drip_runs", "temp_qty": qty})
                 return bot.send_message(uid, "🔢 **Drip-Feed Runs:**\nHow many times should this quantity be sent? (e.g. 5)", parse_mode="Markdown")
             
-            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u))
+            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u), sid=s.get('service'))
             cost = (rate / 1000) * qty
             curr = u.get("currency", "BDT")
             
@@ -1240,7 +1245,7 @@ def universal_router(message):
             
             services = get_cached_services()
             s = next((x for x in services if str(x.get('service', '0')) == str(sid)), None)
-            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u))
+            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u), sid=s.get('service'))
             
             total_qty = qty * runs
             cost = (rate / 1000) * total_qty
@@ -1277,7 +1282,7 @@ def universal_router(message):
             
             services = get_cached_services()
             s = next((x for x in services if str(x.get('service', '0')) == str(sid)), None)
-            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u))
+            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u), sid=s.get('service'))
             
             total_qty = posts * qty
             cost = (rate / 1000) * total_qty
@@ -1315,7 +1320,7 @@ def universal_router(message):
                 return bot.send_message(uid, f"❌ Error on line {idx+1}: " +
                     __import__('features').quantity_help(_mn, _mx, qty=qty))
             
-            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u))
+            rate = calculate_price(s.get('rate', 0.0), u.get('spent', 0), __import__('features').effective_discount(u), sid=s.get('service'))
             cost = (rate / 1000) * qty
             total_cost += cost
             bulk_draft.append({"sid": sid, "link": link, "qty": qty, "cost": cost})

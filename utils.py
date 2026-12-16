@@ -438,27 +438,58 @@ def auto_redis_cleanup_cron():
 
 threading.Thread(target=auto_redis_cleanup_cron, daemon=True).start()
 
-def get_cached_services():
+def get_service_overrides():
+    """Admin per-service overrides {sid: {disabled, margin}} (60s cache)."""
     try:
-        cached = redis_client.get("services_cache")
-        if cached: 
+        cached = redis_client.get("service_overrides_cache")
+        if cached:
             return json.loads(cached)
     except Exception: pass
-    
-    cache = config_col.find_one({"_id": "api_cache"})
-    data = cache.get('data', []) if cache else []
-    if data:
-        try: redis_client.setex("services_cache", 43200, json.dumps(data))
-        except Exception: pass
+    try:
+        doc = config_col.find_one({"_id": "service_overrides"}) or {}
+        overrides = doc.get('overrides', {}) or {}
+    except Exception:
+        overrides = {}
+    try: redis_client.setex("service_overrides_cache", 60, json.dumps(overrides))
+    except Exception: pass
+    return overrides
+
+def get_cached_services(include_disabled=False):
+    data = None
+    try:
+        cached = redis_client.get("services_cache")
+        if cached:
+            data = json.loads(cached)
+    except Exception: pass
+    if data is None:
+        cache = config_col.find_one({"_id": "api_cache"})
+        data = cache.get('data', []) if cache else []
+        if data:
+            try: redis_client.setex("services_cache", 43200, json.dumps(data))
+            except Exception: pass
+    if include_disabled:
+        return data
+    # Admin-disabled services disappear from the bot (listing + ordering).
+    try:
+        overrides = get_service_overrides()
+        disabled = {str(k) for k, v in overrides.items() if v.get('disabled')}
+        if disabled:
+            return [s for s in data if str(s.get('service')) not in disabled]
+    except Exception: pass
     return data
 
-def calculate_price(base_rate, user_spent, user_custom_discount=0.0):
+def calculate_price(base_rate, user_spent, user_custom_discount=0.0, sid=None):
     s = get_settings()
     base = float(base_rate)
     profit = float(s.get('profit_margin', 20.0))
+    if sid is not None:
+        _ov = get_service_overrides().get(str(sid), {})
+        if _ov.get('margin') is not None:
+            profit = float(_ov['margin'])  # per-service override wins
+
     profit_tiers = s.get('profit_tiers', [])
-    
-    if profit_tiers:
+    _has_override = sid is not None and get_service_overrides().get(str(sid), {}).get('margin') is not None
+    if profit_tiers and not _has_override:
         for tier in profit_tiers:
             try:
                 t_min = float(tier.get('min', 0))
