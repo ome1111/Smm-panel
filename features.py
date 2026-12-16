@@ -12,9 +12,10 @@ from telebot import types
 from pymongo.errors import DuplicateKeyError
 
 from loader import bot, db, users_col, orders_col, config_col, redis_client
-from config import ADMIN_ID
+from config import ADMIN_ID, API_URL, API_KEY
 import utils
 import api
+import balance_alerts
 
 # ---------------------------------------------------------------- env config
 def _f(name, default):
@@ -30,7 +31,8 @@ VIP_DISCOUNT    = _f('VIP_DISCOUNT_PCT', 10)
 ADMIN_2FA       = os.environ.get('ADMIN_2FA', '0') == '1'   # off by default
 PROVIDER2_URL   = os.environ.get('PROVIDER2_URL', '')
 PROVIDER2_KEY   = os.environ.get('PROVIDER2_KEY', '')
-LOW_BALANCE_USD = _f('LOW_BALANCE_ALERT_USD', 5)
+# LOW_PROVIDER_BALANCE is the documented name; LOW_BALANCE_ALERT_USD kept as fallback
+LOW_BALANCE_USD = _f('LOW_PROVIDER_BALANCE', os.environ.get('LOW_BALANCE_ALERT_USD', 5))
 BACKUP_DIR      = os.environ.get('BACKUP_DIR', 'backups')
 ANNOUNCE_CHANNEL_ID = os.environ.get('ANNOUNCE_CHANNEL_ID', '')  # empty = auto-post off
 INACTIVE_DAYS   = _i('INACTIVE_DAYS', 7)
@@ -648,6 +650,44 @@ def cmd_maintenance(message):
                      parse_mode='Markdown')
 
 
+
+# ---------------------------------------------------------------- low-balance alerts
+class _MongoAlertStore:
+    """Last-alert state per provider in Mongo (survives restarts)."""
+    @staticmethod
+    def _id(label):
+        return f'low_balance_alert:{label}'
+    def get(self, label):
+        try:
+            doc = config_col.find_one({'_id': self._id(label)})
+            if doc and 'ts' in doc:
+                return {'ts': float(doc['ts']),
+                        'balance': float(doc.get('balance', 0))}
+        except Exception:
+            pass
+        return None
+    def set(self, label, state):
+        config_col.update_one(
+            {'_id': self._id(label)},
+            {'$set': {'ts': float(state['ts']),
+                      'balance': float(state['balance'])}},
+            upsert=True)
+    def clear(self, label):
+        try:
+            config_col.delete_one({'_id': self._id(label)})
+        except Exception:
+            pass
+
+def check_low_provider_balances(now_ts=None):
+    """Hourly check; sends at most one alert/24h/provider (see balance_alerts)."""
+    providers = balance_alerts.configured_providers(
+        API_URL, API_KEY, PROVIDER2_URL, PROVIDER2_KEY)
+    return balance_alerts.check_low_balances(
+        _MongoAlertStore(), providers, api.get_provider_balance,
+        lambda label, bal: alert_admin(
+            f'⚠️ **LOW PROVIDER BALANCE** ({label}): ${bal:.2f}'),
+        time.time() if now_ts is None else now_ts, LOW_BALANCE_USD)
+
 # ---------------------------------------------------------------- background jobs
 def _daily_jobs():
     last_report = last_backup = None
@@ -665,12 +705,10 @@ def _daily_jobs():
             if now.hour == 3 and last_backup != now.date():
                 last_backup = now.date()
                 logging.info(f"Mongo backup: {backup_mongo()}")
-            # low provider balance (main + provider2), checked hourly-ish
-            for label, url, key in [('Main', None, None),
-                                    ('Provider2', PROVIDER2_URL, PROVIDER2_KEY)]:
-                bal = api.get_provider_balance(url, key)
-                if bal is not None and bal < LOW_BALANCE_USD:
-                    alert_admin(f'⚠️ **LOW PROVIDER BALANCE** ({label}): ${bal:.2f}')
+            # low provider balance, checked hourly; alerting itself is
+            # rate-limited (24h cooldown/provider, persisted in Mongo) and
+            # Provider2 only counts when genuinely configured & distinct
+            check_low_provider_balances()
         except Exception as e:
             logging.error(f'features daily jobs: {e}')
         time.sleep(3600)

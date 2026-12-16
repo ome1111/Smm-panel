@@ -59,7 +59,7 @@ if not SECRET_KEY:
 # VIP_PRICE_USD=5 VIP_DAYS=30 VIP_DISCOUNT_PCT=10
 # ADMIN_2FA=0            (1 = Telegram OTP after admin password; off by default)
 # PROVIDER2_URL= PROVIDER2_KEY=        (second SMM provider for price compare/balance alert)
-# LOW_BALANCE_ALERT_USD=5
+# LOW_PROVIDER_BALANCE=5   (low-balance alert threshold; max 1 alert/24h/provider)
 # REF_TIERS=0:5,10:7,50:10             (min verified refs : commission %)
 # BKASH_VERIFY_URL= BKASH_VERIFY_TOKEN=   (optional gateway verify hook; unset = manual/SMS flow)
 # NAGAD_VERIFY_URL= NAGAD_VERIFY_TOKEN=
