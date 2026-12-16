@@ -1,5 +1,4 @@
-from gevent import monkey
-monkey.patch_all()
+# gevent monkey-patch removed: caused threading KeyError noise with sync gunicorn worker
 import os
 import time
 import random
