@@ -27,43 +27,49 @@
 </head>
 <body class="flex h-screen overflow-hidden bg-[url('https://www.transparenttextures.com/patterns/stardust.png')]">
 
-    <aside class="w-64 glass-card m-4 flex flex-col cyber-border z-20">
+    <!-- Mobile sidebar backdrop -->
+    <div id="sidebarBackdrop" onclick="closeSidebar()" class="fixed inset-0 bg-black/70 backdrop-blur-sm z-30 hidden lg:hidden"></div>
+
+    <aside id="sidebar" class="fixed inset-y-0 left-0 w-64 max-w-[85vw] glass-card m-4 flex flex-col cyber-border z-40 -translate-x-[calc(100%+1.5rem)] transition-transform duration-300 ease-in-out lg:static lg:z-20 lg:translate-x-0 lg:shrink-0">
         <div class="p-6 border-b border-slate-700/50 flex items-center justify-between">
             <h1 class="text-2xl font-bold text-transparent bg-clip-text bg-gradient-to-r from-sky-400 to-blue-500">
                 <i class="fas fa-shield-halved mr-2"></i> TITAN
             </h1>
+            <button type="button" onclick="closeSidebar()" aria-label="Close menu" class="lg:hidden text-slate-400 hover:text-white transition text-xl leading-none px-1">
+                <i class="fas fa-times"></i>
+            </button>
         </div>
         
         <nav class="flex-1 overflow-y-auto py-4 space-y-1 px-3">
-            <button onclick="switchTab('dashboard')" class="tab-btn active w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
+            <button data-tab="dashboard" onclick="switchTab('dashboard', this)" class="tab-btn active w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
                 <i class="fas fa-chart-line w-5 text-center"></i> Dashboard
             </button>
-            <button onclick="switchTab('users')" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
+            <button data-tab="users" onclick="switchTab('users', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
                 <i class="fas fa-users w-5 text-center"></i> Manage Users
             </button>
-            <button onclick="switchTab('orders')" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
+            <button data-tab="orders" onclick="switchTab('orders', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
                 <i class="fas fa-shopping-cart w-5 text-center"></i> Order History
             </button>
-            <button onclick="switchTab('tickets')" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800 relative">
+            <button data-tab="tickets" onclick="switchTab('tickets', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800 relative">
                 <i class="fas fa-headset w-5 text-center"></i> Support Tickets
                 {% set open_t = tickets|selectattr("status", "equalto", "open")|list|length %}
                 {% if open_t > 0 %}
                     <span class="absolute right-4 bg-red-500 text-white text-xs font-bold px-2 py-0.5 rounded-full animate-pulse">{{ open_t }}</span>
                 {% endif %}
             </button>
-            <button onclick="switchTab('vouchers')" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
+            <button data-tab="vouchers" onclick="switchTab('vouchers', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
                 <i class="fas fa-ticket-alt w-5 text-center"></i> Promo Vouchers
             </button>
-            <button onclick="switchTab('logs')" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
+            <button data-tab="logs" onclick="switchTab('logs', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
                 <i class="fas fa-terminal w-5 text-center text-green-400"></i> System Logs
             </button>
-            <button onclick="switchTab('pro')" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
+            <button data-tab="pro" onclick="switchTab('pro', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-slate-300 hover:bg-slate-800">
                 <i class="fas fa-bolt w-5 text-center text-yellow-400"></i> Pro Actions
             </button>
             
             <div class="my-4 border-t border-slate-700/50"></div>
             
-            <button onclick="switchTab('settings')" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-sky-400 hover:bg-slate-800">
+            <button data-tab="settings" onclick="switchTab('settings', this)" class="tab-btn w-full text-left px-4 py-3 rounded-lg flex items-center gap-3 font-semibold text-sky-400 hover:bg-slate-800">
                 <i class="fas fa-cog w-5 text-center"></i> Master Settings
             </button>
         </nav>
@@ -75,26 +81,40 @@
         </div>
     </aside>
 
-    <main class="flex-1 p-4 overflow-y-auto relative">
+    <main class="flex-1 min-w-0 p-4 overflow-y-auto relative">
+
+        <!-- Mobile top bar -->
+        <div class="lg:hidden sticky top-0 z-10 glass-card px-4 py-3 mb-4 flex items-center gap-3">
+            <button type="button" onclick="openSidebar()" aria-label="Open menu" class="text-sky-400 hover:text-sky-300 transition text-xl leading-none px-1">
+                <i class="fas fa-bars"></i>
+            </button>
+            <span class="text-lg font-bold text-transparent bg-clip-text bg-gradient-to-r from-sky-400 to-blue-500">
+                <i class="fas fa-shield-halved mr-1"></i> TITAN
+            </span>
+            {% set open_t = tickets|selectattr("status", "equalto", "open")|list|length %}
+            {% if open_t > 0 %}
+            <button type="button" onclick="switchTab('tickets')" class="ml-auto bg-red-500 text-white text-xs font-bold px-2 py-0.5 rounded-full animate-pulse" title="Open support tickets">{{ open_t }} ticket{{ 's' if open_t != 1 }}</button>
+            {% endif %}
+        </div>
         
         <section id="tab-dashboard" class="tab-content block space-y-6">
             <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-                <div class="glass-card p-6 border-l-4 border-blue-500 hover:scale-[1.02] transition-transform">
+                <div class="glass-card relative overflow-hidden p-6 border-l-4 border-blue-500 hover:scale-[1.02] transition-transform">
                     <p class="text-slate-400 text-sm font-bold tracking-wider mb-1">TOTAL USERS</p>
                     <h3 class="text-3xl font-bold text-white">{{ u_count }}</h3>
                     <i class="fas fa-users absolute top-6 right-6 text-3xl text-blue-500/20"></i>
                 </div>
-                <div class="glass-card p-6 border-l-4 border-emerald-500 hover:scale-[1.02] transition-transform">
+                <div class="glass-card relative overflow-hidden p-6 border-l-4 border-emerald-500 hover:scale-[1.02] transition-transform">
                     <p class="text-slate-400 text-sm font-bold tracking-wider mb-1">USER BALANCE</p>
                     <h3 class="text-3xl font-bold text-emerald-400">{{ bal }}</h3>
                     <i class="fas fa-wallet absolute top-6 right-6 text-3xl text-emerald-500/20"></i>
                 </div>
-                <div class="glass-card p-6 border-l-4 border-purple-500 hover:scale-[1.02] transition-transform">
+                <div class="glass-card relative overflow-hidden p-6 border-l-4 border-purple-500 hover:scale-[1.02] transition-transform">
                     <p class="text-slate-400 text-sm font-bold tracking-wider mb-1">TOTAL SALES</p>
                     <h3 class="text-3xl font-bold text-purple-400">{{ sales }}</h3>
                     <i class="fas fa-shopping-bag absolute top-6 right-6 text-3xl text-purple-500/20"></i>
                 </div>
-                <div class="glass-card p-6 border-l-4 border-amber-500 hover:scale-[1.02] transition-transform">
+                <div class="glass-card relative overflow-hidden p-6 border-l-4 border-amber-500 hover:scale-[1.02] transition-transform">
                     <p class="text-slate-400 text-sm font-bold tracking-wider mb-1">ESTIMATED PROFIT</p>
                     <h3 class="text-3xl font-bold text-amber-400">{{ profit }}</h3>
                     <p class="text-xs text-amber-500/70 mt-1">Based on {{ s.get('profit_margin', 20) }}% Global Margin</p>
@@ -140,7 +160,7 @@
                 <div class="flex flex-col md:flex-row justify-between items-center mb-6 gap-4">
                     <h2 class="text-2xl font-bold flex items-center gap-2"><i class="fas fa-users-cog text-sky-400"></i> User Management</h2>
                     
-                    <form action="/" method="GET" class="relative w-full md:w-64">
+                    <form action="/#users" method="GET" class="relative w-full md:w-64">
                         <input type="text" name="search" value="{{ search_query }}" placeholder="Search ID or Name..." class="w-full bg-slate-900 border border-slate-700 rounded-full px-4 py-2 pl-10 text-white outline-none focus:border-sky-500 transition">
                         <i class="fas fa-search absolute left-4 top-3 text-slate-500"></i>
                         <button type="submit" class="hidden"></button>
@@ -166,12 +186,12 @@
                                     <div class="text-xs text-slate-400 truncate max-w-[150px]">{{ u.name|default('Unknown') }}</div>
                                 </td>
                                 <td class="p-4">
-                                    <div class="font-bold text-emerald-400">${{ "%.3f"|format(u.balance|default(0)) }}</div>
-                                    <div class="text-xs text-slate-500">Earned: ${{ "%.3f"|format(u.ref_earnings|default(0)) }}</div>
+                                    <div class="font-bold text-emerald-400">${{ "%.3f"|format(u.balance|default(0, true)) }}</div>
+                                    <div class="text-xs text-slate-500">Earned: ${{ "%.3f"|format(u.ref_earnings|default(0, true)) }}</div>
                                     <div class="text-[11px] text-sky-400 mt-0.5"><i class="fas fa-users"></i> Total Refs: <b>{{ u.ref_count|default(0) }}</b></div>
                                 </td>
                                 <td class="p-4">
-                                    <div class="font-bold text-purple-400">${{ "%.2f"|format(u.spent|default(0)) }}</div>
+                                    <div class="font-bold text-purple-400">${{ "%.2f"|format(u.spent|default(0, true)) }}</div>
                                     <div class="text-xs px-2 py-0.5 bg-slate-700 rounded-full inline-block mt-1">
                                         {% if u.tier_override %}🎯 {{ u.tier_override|upper }}
                                         {% else %}👑 Auto Tier
@@ -210,10 +230,10 @@
                     <span class="text-slate-400">Showing Page {{ page }} of {{ total_pages }}</span>
                     <div class="flex gap-2">
                         {% if page > 1 %}
-                            <a href="/?page={{ page - 1 }}" class="bg-slate-800 hover:bg-slate-700 text-white px-4 py-2 rounded transition"><i class="fas fa-chevron-left"></i> Prev</a>
+                            <a href="/?page={{ page - 1 }}{% if search_query %}&search={{ search_query|urlencode }}{% endif %}#users" class="bg-slate-800 hover:bg-slate-700 text-white px-4 py-2 rounded transition"><i class="fas fa-chevron-left"></i> Prev</a>
                         {% endif %}
                         {% if page < total_pages %}
-                            <a href="/?page={{ page + 1 }}" class="bg-sky-500 hover:bg-sky-400 text-slate-900 font-bold px-4 py-2 rounded transition">Next <i class="fas fa-chevron-right"></i></a>
+                            <a href="/?page={{ page + 1 }}{% if search_query %}&search={{ search_query|urlencode }}{% endif %}#users" class="bg-sky-500 hover:bg-sky-400 text-slate-900 font-bold px-4 py-2 rounded transition">Next <i class="fas fa-chevron-right"></i></a>
                         {% endif %}
                     </div>
                 </div>
@@ -305,7 +325,7 @@
                                 </td>
                                 <td class="p-4">
                                     <div class="font-bold">{{ o.qty }}</div>
-                                    <div class="text-xs text-purple-400 font-mono">${{ "%.3f"|format(o.cost) }}</div>
+                                    <div class="text-xs text-purple-400 font-mono">${{ "%.3f"|format(o.cost|default(0, true)) }}</div>
                                 </td>
                                 <td class="p-4">
                                     {% if o.is_shadow %}
@@ -313,9 +333,9 @@
                                     {% elif o.status == 'completed' %}
                                         <span class="bg-emerald-500/20 text-emerald-400 px-2 py-1 rounded text-xs">Completed</span>
                                     {% elif o.status in ['canceled', 'fail', 'refunded'] %}
-                                        <span class="bg-red-500/20 text-red-400 px-2 py-1 rounded text-xs">{{ o.status|title }}</span>
+                                        <span class="bg-red-500/20 text-red-400 px-2 py-1 rounded text-xs">{{ o.status|default('pending', true)|title }}</span>
                                     {% else %}
-                                        <span class="bg-amber-500/20 text-amber-400 px-2 py-1 rounded text-xs">{{ o.status|title }}</span>
+                                        <span class="bg-amber-500/20 text-amber-400 px-2 py-1 rounded text-xs">{{ o.status|default('pending', true)|title }}</span>
                                     {% endif %}
                                 </td>
                                 <td class="p-4 text-right space-x-1">
@@ -350,7 +370,7 @@
                         </div>
                         
                         <div class="text-xs text-slate-500 font-mono mb-2">UID: {{ t.uid }} | Ticket: #{{ t._id|string|truncate(8, True, '') }}</div>
-                        <h4 class="font-bold text-white mb-2">{{ t.subject }}</h4>
+                        <h4 class="font-bold text-white mb-2 break-words">{{ t.subject }}</h4>
                         <p class="text-slate-400 text-sm mb-4 bg-slate-900 p-3 rounded-lg border border-slate-700/50 break-words">{{ t.msg }}</p>
                         
                         {% if t.status == 'open' %}
@@ -402,9 +422,9 @@
                     <div class="bg-slate-800 p-4 rounded-lg border border-slate-700 flex justify-between items-center relative overflow-hidden">
                         <div class="absolute -right-6 -top-6 w-20 h-20 bg-orange-500/20 rounded-full blur-xl"></div>
                         <div>
-                            <div class="font-bold text-xl text-orange-400 font-mono tracking-wider">{{ v.code }}</div>
+                            <div class="font-bold text-xl text-orange-400 font-mono tracking-wider break-all">{{ v.code }}</div>
                             <div class="text-sm text-slate-400 mt-1">Reward: <span class="text-emerald-400 font-bold">${{ v.amount }}</span></div>
-                            <div class="text-xs text-slate-500 mt-1">Used: {{ v.used_by|length }} / {{ v.limit }}</div>
+                            <div class="text-xs text-slate-500 mt-1">Used: {{ v.used_by|default([], true)|length }} / {{ v.limit|default(0, true) }}</div>
                         </div>
                     </div>
                     {% else %}
@@ -424,7 +444,7 @@
                 <div class="bg-slate-950 p-4 rounded-lg border border-slate-800 h-96 overflow-y-auto font-mono text-sm">
                     {% for l in system_logs %}
                     <div class="mb-4 pb-4 border-b border-slate-800/50 last:border-0">
-                        <div class="text-xs text-slate-500 mb-1">[{{ l.date.strftime('%Y-%m-%d %H:%M:%S') if l.date else 'Unknown Time' }}] Source: <span class="text-sky-400">{{ l.source }}</span></div>
+                        <div class="text-xs text-slate-500 mb-1">[{{ l.date.strftime('%Y-%m-%d %H:%M:%S') if l.date and l.date.strftime is defined else (l.date or 'Unknown Time') }}] Source: <span class="text-sky-400">{{ l.source }}</span></div>
                         <div class="text-red-400 break-words">{{ l.error }}</div>
                     </div>
                     {% else %}
@@ -437,7 +457,7 @@
         </section>
 
         <section id="tab-pro" class="tab-content hidden space-y-6">
-            <div class="glass-card p-6 border-l-4 border-yellow-500">
+            <div class="glass-card relative overflow-hidden p-6 border-l-4 border-yellow-500">
                 <h3 class="text-2xl font-bold mb-2 flex items-center gap-2"><i class="fas fa-bolt text-yellow-400"></i> Pro Developer Tools</h3>
                 <p class="text-slate-400 text-sm mb-6">These tools interact directly with the high-speed Redis In-Memory Database to resolve stuck processes and clear caches instantly.</p>
                 
@@ -472,7 +492,7 @@
         <section id="tab-settings" class="tab-content hidden pb-20">
             <form action="/settings" method="post" class="space-y-6">
                 
-                <div class="glass-card p-6 border-l-4 border-pink-500">
+                <div class="glass-card relative overflow-hidden p-6 border-l-4 border-pink-500">
                     <h3 class="text-xl font-bold text-white border-b border-slate-700/50 pb-3 mb-4">
                         <i class="fas fa-ad text-pink-400"></i> WebApp Ad Networks & Monetization
                     </h3>
@@ -527,7 +547,7 @@
                                 </div>
                             </label>
                         </div>
-                        <div class="col-span-2">
+                        <div class="md:col-span-2">
                              <label class="flex items-center gap-3 cursor-pointer p-4 bg-red-900/20 border border-red-500/50 rounded hover:border-red-500 transition">
                                 <input type="checkbox" name="maintenance" {% if s.get('maintenance') %}checked{% endif %} class="w-5 h-5 accent-red-500 rounded cursor-pointer">
                                 <div>
@@ -540,10 +560,10 @@
                     </div>
                 </div>
 
-                <div class="glass-card p-6 border-l-4 border-emerald-500">
+                <div class="glass-card relative overflow-hidden p-6 border-l-4 border-emerald-500">
                     <h3 class="text-xl font-bold border-b border-slate-700/50 pb-3 mb-4"><i class="fas fa-magic text-emerald-400"></i> Auto Fake Proof Engine</h3>
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-                        <div class="col-span-2">
+                        <div class="md:col-span-2">
                             <label class="flex items-center gap-3 cursor-pointer p-3 bg-slate-800 border border-slate-700 rounded hover:border-emerald-500 transition">
                                 <input type="checkbox" name="fake_proof_status" {% if s.get('fake_proof_status') %}checked{% endif %} class="w-5 h-5 accent-emerald-500 rounded cursor-pointer">
                                 <span class="font-bold text-emerald-400">Enable Fake Proof Generation</span>
@@ -586,7 +606,7 @@
                     </div>
                 </div>
 
-                <div class="glass-card p-6 border-l-4 border-amber-500">
+                <div class="glass-card relative overflow-hidden p-6 border-l-4 border-amber-500">
                     <h3 class="text-xl font-bold border-b border-slate-700/50 pb-3 mb-4"><i class="fas fa-gift text-amber-400"></i> Bonuses & Commissions</h3>
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
                         <div class="flex flex-col gap-2">
@@ -610,6 +630,21 @@
                         <div>
                             <label class="block text-sm font-bold text-slate-400 mb-2">Deposit Commission (%)</label>
                             <input type="number" step="0.1" name="dep_commission" value="{{ s.get('dep_commission', 5.0) }}" class="w-full bg-slate-900 border border-slate-700 rounded px-4 py-3 text-white outline-none focus:border-amber-500 transition">
+                        </div>
+                        <div>
+                            <label class="block text-sm font-bold text-slate-400 mb-2">Monthly Rewards Top 1 / 2 / 3 ($)</label>
+                            <div class="grid grid-cols-3 gap-2">
+                                <input type="number" step="0.01" name="reward_top1" value="{{ s.get('reward_top1', 10.0) }}" class="w-full bg-slate-900 border border-slate-700 rounded px-3 py-3 text-white outline-none focus:border-amber-500 transition" title="Top 1 reward">
+                                <input type="number" step="0.01" name="reward_top2" value="{{ s.get('reward_top2', 5.0) }}" class="w-full bg-slate-900 border border-slate-700 rounded px-3 py-3 text-white outline-none focus:border-amber-500 transition" title="Top 2 reward">
+                                <input type="number" step="0.01" name="reward_top3" value="{{ s.get('reward_top3', 2.0) }}" class="w-full bg-slate-900 border border-slate-700 rounded px-3 py-3 text-white outline-none focus:border-amber-500 transition" title="Top 3 reward">
+                            </div>
+                        </div>
+                        <div class="flex flex-col gap-2">
+                            <label class="flex items-center gap-3 cursor-pointer p-3 bg-slate-800 border border-slate-700 rounded hover:border-amber-500 transition">
+                                <input type="checkbox" name="stars_active" {% if s.get('stars_active') %}checked{% endif %} class="w-5 h-5 accent-amber-500 rounded cursor-pointer">
+                                <span>Telegram Stars Payment</span>
+                            </label>
+                            <input type="number" step="1" name="stars_rate" value="{{ s.get('stars_rate', 50) }}" placeholder="Stars per $1" class="w-full bg-slate-900 border border-slate-700 rounded px-4 py-2 text-white outline-none focus:border-amber-500 text-sm">
                         </div>
                     </div>
                 </div>
@@ -714,8 +749,8 @@
                     </div>
                 </div>
 
-                <div class="fixed bottom-6 right-6 z-40">
-                    <button type="submit" class="bg-sky-500 hover:bg-sky-400 text-slate-900 font-bold py-4 px-8 rounded-full shadow-[0_0_30px_rgba(56,189,248,0.6)] hover:shadow-[0_0_50px_rgba(56,189,248,0.8)] transition-all transform hover:scale-105 flex items-center gap-3 text-lg">
+                <div class="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-40">
+                    <button type="submit" class="bg-sky-500 hover:bg-sky-400 text-slate-900 font-bold py-3 px-5 sm:py-4 sm:px-8 rounded-full shadow-[0_0_30px_rgba(56,189,248,0.6)] hover:shadow-[0_0_50px_rgba(56,189,248,0.8)] transition-all transform hover:scale-105 flex items-center gap-3 text-base sm:text-lg">
                         <i class="fas fa-save"></i> SAVE ALL SETTINGS
                     </button>
                 </div>
@@ -725,12 +760,30 @@
     </main>
 
     <script>
-        function switchTab(tabId) {
+        function openSidebar() {
+            document.getElementById('sidebar').classList.remove('-translate-x-[calc(100%+1.5rem)]');
+            document.getElementById('sidebarBackdrop').classList.remove('hidden');
+        }
+        function closeSidebar() {
+            document.getElementById('sidebar').classList.add('-translate-x-[calc(100%+1.5rem)]');
+            document.getElementById('sidebarBackdrop').classList.add('hidden');
+        }
+        function switchTab(tabId, btn) {
+            const section = document.getElementById('tab-' + tabId);
+            if (!section) return;
             document.querySelectorAll('.tab-content').forEach(el => el.classList.add('hidden'));
             document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
-            document.getElementById('tab-' + tabId).classList.remove('hidden');
-            event.currentTarget.classList.add('active');
+            section.classList.remove('hidden');
+            const activeBtn = btn || document.querySelector('.tab-btn[data-tab="' + tabId + '"]');
+            if (activeBtn) activeBtn.classList.add('active');
+            if (history.replaceState) history.replaceState(null, '', '#' + tabId);
+            closeSidebar();
         }
+        // Restore tab from URL hash (e.g. after user search / pagination reload)
+        (function () {
+            const tab = (location.hash || '').replace('#', '');
+            if (tab && document.getElementById('tab-' + tab)) switchTab(tab);
+        })();
 
         // Modal Functions
         function openEditModal(uid, bal, spent, ref, points, discount, tier) {

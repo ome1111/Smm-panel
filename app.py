@@ -217,7 +217,7 @@ def get_dashboard_stats():
 def index():
     if 'admin' not in session: return redirect(url_for('login'))
     
-    try: page = int(request.args.get('page', 1))
+    try: page = max(1, int(request.args.get('page', 1)))
     except Exception: page = 1
     per_page = 50
     
@@ -343,31 +343,38 @@ def save_settings():
     _old_flash = (bool(current_settings.get('flash_sale_active')),
                   float(current_settings.get('flash_sale_discount', 0) or 0))
 
+    def _f(v, d=0.0):
+        try: return float(v)
+        except Exception: return d
+    def _i(v, d=0):
+        try: return int(float(v))
+        except Exception: return d
+
     # Update with new values from the form
     current_settings.update({
-        "profit_margin": float(request.form.get('profit_margin', 20.0)),
+        "profit_margin": _f(request.form.get('profit_margin', 20.0), 20.0),
         "channels": [c.strip() for c in request.form.get('channels', '').split(',') if c.strip()],
         "log_channel": request.form.get('log_channel', ''),
         "maintenance": 'maintenance' in request.form,
         "maintenance_msg": request.form.get('maintenance_msg', 'Bot is upgrading.'),
         "proof_channel": request.form.get('proof_channel', ''),
-        "fake_dep_freq": int(request.form.get('fake_dep_freq', 2)),
-        "fake_ord_freq": int(request.form.get('fake_ord_freq', 3)),
-        "fake_deposit_min": float(request.form.get('fake_deposit_min', 0.01)),
-        "fake_deposit_max": float(request.form.get('fake_deposit_max', 20.0)),
-        "fake_order_min": float(request.form.get('fake_order_min', 0.01)),
-        "fake_order_max": float(request.form.get('fake_order_max', 10.0)),
+        "fake_dep_freq": _i(request.form.get('fake_dep_freq', 2), 2),
+        "fake_ord_freq": _i(request.form.get('fake_ord_freq', 3), 3),
+        "fake_deposit_min": _f(request.form.get('fake_deposit_min', 0.01), 0.01),
+        "fake_deposit_max": _f(request.form.get('fake_deposit_max', 20.0), 20.0),
+        "fake_order_min": _f(request.form.get('fake_order_min', 0.01), 0.01),
+        "fake_order_max": _f(request.form.get('fake_order_max', 10.0), 10.0),
         "fake_proof_status": 'fake_proof_status' in request.form,
         "night_mode": 'night_mode' in request.form,
         "flash_sale_active": 'flash_sale_active' in request.form,
-        "flash_sale_discount": float(request.form.get('flash_sale_discount', 0.0)),
+        "flash_sale_discount": _f(request.form.get('flash_sale_discount', 0.0), 0.0),
         "welcome_bonus_active": 'welcome_bonus_active' in request.form,
-        "welcome_bonus": float(request.form.get('welcome_bonus', 0.0)),
-        "ref_bonus": float(request.form.get('ref_bonus', 0.05)),
-        "dep_commission": float(request.form.get('dep_commission', 5.0)),
-        "reward_top1": float(request.form.get('reward_top1', 10.0)),
-        "reward_top2": float(request.form.get('reward_top2', 5.0)),
-        "reward_top3": float(request.form.get('reward_top3', 2.0)),
+        "welcome_bonus": _f(request.form.get('welcome_bonus', 0.0), 0.0),
+        "ref_bonus": _f(request.form.get('ref_bonus', 0.05), 0.05),
+        "dep_commission": _f(request.form.get('dep_commission', 5.0), 5.0),
+        "reward_top1": _f(request.form.get('reward_top1', 10.0), 10.0),
+        "reward_top2": _f(request.form.get('reward_top2', 5.0), 5.0),
+        "reward_top3": _f(request.form.get('reward_top3', 2.0), 2.0),
         
         "cryptomus_merchant": request.form.get('cryptomus_merchant', '').strip(),
         "cryptomus_api": request.form.get('cryptomus_api', '').strip(),
@@ -385,7 +392,14 @@ def save_settings():
         "payeer_secret": request.form.get('payeer_secret', '').strip(),
         "payeer_active": 'payeer_active' in request.form,
         
-        "stars_rate": int(request.form.get('stars_rate', 50)),
+        "monetag_zone": request.form.get('monetag_zone', '').strip(),
+        "adsterra_link": request.form.get('adsterra_link', '').strip(),
+        "ad_reward_monetag": _f(request.form.get('ad_reward_monetag', 0.005), 0.005),
+        "ad_reward_adsterra": _f(request.form.get('ad_reward_adsterra', 0.003), 0.003),
+        "ad_cooldown": _i(request.form.get('ad_cooldown', 300), 300),
+        "banner_html_top": request.form.get('banner_html_top', ''),
+        "banner_html_bottom": request.form.get('banner_html_bottom', ''),
+        "stars_rate": _i(request.form.get('stars_rate', 50), 50),
         "stars_active": 'stars_active' in request.form,
     })
     
@@ -397,7 +411,7 @@ def save_settings():
     
     for i in range(len(pay_names)):
         if pay_names[i].strip():
-            payments.append({"name": pay_names[i].strip(), "rate": float(pay_rates[i]), "address": pay_addrs[i].strip()})
+            payments.append({"name": pay_names[i].strip(), "rate": _f(pay_rates[i] if i < len(pay_rates) else 0), "address": pay_addrs[i].strip() if i < len(pay_addrs) else ""})
     current_settings["payments"] = payments
 
     # 2. Profit Tiers
@@ -409,11 +423,12 @@ def save_settings():
     for i in range(len(tier_mins)):
         if tier_mins[i].strip() and tier_maxs[i].strip() and tier_margins[i].strip():
             profit_tiers.append({
-                "min": float(tier_mins[i]),
-                "max": float(tier_maxs[i]),
-                "margin": float(tier_margins[i])
+                "min": _f(tier_mins[i]),
+                "max": _f(tier_maxs[i]),
+                "margin": _f(tier_margins[i])
             })
-    current_settings["profit_tiers"] = profit_tiers
+    if profit_tiers:
+        current_settings["profit_tiers"] = profit_tiers
 
     # 3. External APIs (Hybrid Mode Fix)
     external_apis = []
@@ -423,7 +438,7 @@ def save_settings():
 
     for i in range(len(ext_urls)):
         if ext_urls[i].strip() and ext_keys[i].strip():
-            srv_list = [sid.strip() for sid in ext_srvs[i].split(',') if sid.strip()]
+            srv_list = [sid.strip() for sid in (ext_srvs[i] if i < len(ext_srvs) else '').split(',') if sid.strip()]
             external_apis.append({
                 "url": ext_urls[i].strip(),
                 "key": ext_keys[i].strip(),
@@ -451,13 +466,17 @@ def save_settings():
 @app.route('/edit_user', methods=['POST'])
 def edit_user():
     if 'admin' not in session: return redirect(url_for('login'))
-    uid = int(request.form.get('user_id'))
+    try: uid = int(request.form.get('user_id'))
+    except Exception: return redirect(url_for('index'))
+    def _f(v, d=0.0):
+        try: return float(v)
+        except Exception: return d
     bal_action = request.form.get('bal_action')
-    bal_val = float(request.form.get('balance_val', 0))
-    spent = float(request.form.get('spent', 0))
-    ref_earn = float(request.form.get('ref_earnings', 0))
-    points = int(request.form.get('points', 0))
-    discount = float(request.form.get('custom_discount', 0))
+    bal_val = _f(request.form.get('balance_val', 0))
+    spent = _f(request.form.get('spent', 0))
+    ref_earn = _f(request.form.get('ref_earnings', 0))
+    points = int(_f(request.form.get('points', 0)))
+    discount = _f(request.form.get('custom_discount', 0))
     tier = request.form.get('tier_override')
     if tier == 'none': tier = None
 
@@ -627,9 +646,12 @@ def smart_bc_task(msg):
 @app.route('/create_voucher', methods=['POST'])
 def create_voucher():
     if 'admin' not in session: return redirect(url_for('login'))
-    code = request.form.get('code').upper()
-    amt = float(request.form.get('amount', 0))
-    limit = int(request.form.get('limit', 1))
+    code = (request.form.get('code') or '').strip().upper()
+    if not code: return redirect(url_for('index'))
+    try: amt = float(request.form.get('amount', 0))
+    except Exception: amt = 0.0
+    try: limit = int(float(request.form.get('limit', 1)))
+    except Exception: limit = 1
     vouchers_col.insert_one({"code": code, "amount": amt, "limit": limit, "used_by": []})
     features.announce(f'🎟️ **NEW VOUCHER!**\nRedeem code `{code}` in the bot '
                       f'for **${amt:.2f}** balance. Limited quantity!')
