@@ -141,7 +141,7 @@
                     <h3 class="text-3xl font-bold {% if provider_balance_low %}text-red-400{% else %}text-cyan-400{% endif %}">{% if provider_balance is not none %}${{ "%.2f"|format(provider_balance) }}{% else %}N/A{% endif %}</h3>
                     {% if provider_balance_low %}<p class="text-xs text-red-400 font-bold mt-1">⚠️ Low! Below ${{ low_balance_threshold }} — recharge provider</p>
                     {% elif provider_balance is none %}<p class="text-xs text-slate-500 mt-1">Provider API unreachable</p>
-                    {% else %}<p class="text-xs text-slate-500 mt-1">1xPanel main provider</p>{% endif %}
+                    {% else %}<p class="text-xs text-slate-500 mt-1">Main provider</p>{% endif %}
                     <i class="fas fa-server absolute top-6 right-6 text-3xl text-cyan-500/20"></i>
                 </div>
             </div>
@@ -900,7 +900,7 @@
                             {% for srv in panel_services %}
                             <tr class="hover:bg-slate-800/50 transition {% if srv._disabled %}opacity-50{% endif %}">
                                 <td class="p-4 font-mono font-bold text-sky-400">{{ srv.service }}</td>
-                                <td class="p-4"><div class="font-bold text-slate-200 whitespace-normal min-w-[220px] max-w-[420px]">{{ srv.name }}</div><div class="text-xs text-slate-500">{{ srv.category|default('', true) }} · Min {{ srv.min }} / Max {{ srv.max }}</div></td>
+                                <td class="p-4"><div class="font-bold text-slate-200 whitespace-normal min-w-[220px] max-w-[420px]">{{ srv._display_name|default(srv.name, true) }}</div><div class="text-xs text-slate-500">{{ srv._display_category|default(srv.category, true) }} · Min {{ srv.min }} / Max {{ srv.max }}</div></td>
                                 <td class="p-4"><div class="text-slate-400 font-mono">${{ srv.rate }}</div><div class="text-emerald-400 font-mono font-bold">${{ srv._sell_rate }}</div></td>
                                 <td class="p-4">
                                     <form action="/service_margin/{{ srv.service }}" method="post" class="flex gap-1">

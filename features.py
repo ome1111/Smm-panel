@@ -515,7 +515,7 @@ def announce_flash_sale(pct):
                     f'limited time. Order now before it ends!')
 
 def announce_new_services(names):
-    names = [str(n)[:80] for n in names if n][:5]
+    names = [utils.strip_provider_brand(str(n))[:80] for n in names if n][:5]
     if not names:
         return False
     body = '\n'.join(f'• {utils.escape_md(n)}' for n in names)

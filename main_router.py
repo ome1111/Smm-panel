@@ -16,7 +16,7 @@ from config import *
 import api
 from utils import (escape_md, get_settings, get_currency_rates, fmt_curr,
                    get_cached_user, clear_cached_user, check_spam, check_maintenance,
-                   get_cached_services, calculate_price, clean_service_name,
+                   get_cached_services, calculate_price, clean_service_name, strip_provider_brand,
                    identify_platform, detect_platform_from_link, generate_progress_bar,
                    get_user_tier, main_menu, check_sub, create_cryptomus_payment,
                    create_coinpayments_payment, create_nowpayments_payment, create_payeer_payment, BASE_URL)
@@ -255,7 +255,7 @@ def show_cats(call):
     all_cats_sorted = sorted(list(set(str(s.get('category', 'Other')) for s in services)))
     for cat in cats[start_idx:end_idx]:
         idx = all_cats_sorted.index(cat)
-        markup.add(types.InlineKeyboardButton(f"📁 {cat[:35]}", callback_data=f"CAT|{idx}|0|all"))
+        markup.add(types.InlineKeyboardButton(f"📁 {strip_provider_brand(cat)[:35]}", callback_data=f"CAT|{idx}|0|all"))
         
     nav = []
     if page > 0: nav.append(types.InlineKeyboardButton("⬅️ Prev", callback_data=f"PLAT|{platform}|{page-1}"))
@@ -986,7 +986,7 @@ def universal_router(message):
                 all_cats_sorted = sorted(list(set(str(s.get('category', 'Other')) for s in services)))
                 for cat in cats[:15]:
                     idx = all_cats_sorted.index(cat)
-                    markup.add(types.InlineKeyboardButton(f"📁 {cat[:35]}", callback_data=f"CAT|{idx}|0|all"))
+                    markup.add(types.InlineKeyboardButton(f"📁 {strip_provider_brand(cat)[:35]}", callback_data=f"CAT|{idx}|0|all"))
                 return bot.send_message(uid, f"✨ **Magic Link Detected!**\n📍 Platform: **{escape_md(platform)}**\n📂 Choose Category for your link:", reply_markup=markup, parse_mode="Markdown", disable_web_page_preview=True)
 
     # 🔥 NEW: Auto Bulk Generator Logic

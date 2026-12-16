@@ -173,7 +173,7 @@ def check_maintenance(chat_id):
 # 2. PRO-LEVEL CACHE, SYNC & HYBRID WORKERS
 # ==========================================
 def auto_sync_services_cron():
-    """Hybrid Sync: 1xpanel + Custom External APIs"""
+    """Hybrid Sync: main provider + Custom External APIs"""
     while True:
         try:
             if not redis_client.set("lock_sync_services_running", "locked", nx=True, ex=43200):
@@ -517,10 +517,23 @@ def calculate_price(base_rate, user_spent, user_custom_discount=0.0, sid=None):
     
     return max(final_rate, 0.001)
 
+
+_PROVIDER_BRAND_RE = re.compile(
+    r'(?i)[\[\(\{]?\s*1x[\s\-_.]*panel(?:\.com)?\s*[\]\)\}]?\s*[-|:\u2013\u2014]?\s*')
+
+def strip_provider_brand(text):
+    """Remove the upstream provider's brand name (all variants) from any
+    user/admin-visible text: plain, spaced, hyphenated, bracketed, domain."""
+    if not text:
+        return text
+    out = _PROVIDER_BRAND_RE.sub(' ', str(text))
+    out = re.sub(r'\s{2,}', ' ', out).strip(' -|:')
+    return out.strip()
+
 def clean_service_name(raw_name):
     if not raw_name: return "Premium Service ⚡"
     try:
-        n = str(raw_name)
+        n = strip_provider_brand(str(raw_name))
         emojis = ""
         n_lower = n.lower()
         
@@ -542,7 +555,7 @@ def clean_service_name(raw_name):
         n = re.sub(r'\[(TG|IG|FB|YT|X|TikTok)\]', r'\1', n, flags=re.IGNORECASE)
         n = re.sub(r'\((TG|IG|FB|YT|X|TikTok)\)', r'\1', n, flags=re.IGNORECASE)
         
-        words = ["1xpanel", "Instant", "fast", "NoRefill", "No refill", "Refill", "Stable", "price", "Non drop", "real"]
+        words = ["Instant", "fast", "NoRefill", "No refill", "Refill", "Stable", "price", "Non drop", "real"]
         for w in words: 
             n = re.sub(r'(?i)\b' + re.escape(w) + r'\b', '', n)
             
@@ -550,7 +563,7 @@ def clean_service_name(raw_name):
         n = " ".join(n.split()).strip()
         
         return f"{n[:45]} {emojis}".strip() if n else f"Premium Service {emojis}"
-    except Exception: return str(raw_name)[:50]
+    except Exception: return strip_provider_brand(str(raw_name))[:50] or "Premium Service"
 
 def identify_platform(cat_name):
     if not cat_name: return "🌐 Other Services"

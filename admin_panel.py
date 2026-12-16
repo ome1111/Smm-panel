@@ -328,6 +328,8 @@ def panel_context(request):
             shown = all_services[:100]
         for s in shown:
             ov = overrides.get(str(s.get('service')), {})
+            s['_display_name'] = utils.strip_provider_brand(s.get('name', '')) or 'Premium Service'
+            s['_display_category'] = utils.strip_provider_brand(s.get('category', ''))
             s['_disabled'] = bool(ov.get('disabled'))
             s['_margin'] = ov.get('margin')
             try:
