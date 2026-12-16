@@ -60,6 +60,26 @@ def webhook():
         return 'OK', 200
     return 'Forbidden', 403
 
+
+# Auto-set Telegram webhook on startup (once per process)
+def _auto_set_webhook():
+    try:
+        time.sleep(5)
+        _url = os.environ.get('RENDER_EXTERNAL_URL', 'https://smmpanel-m7ud.onrender.com')
+        _target = f"{_url.rstrip('/')}/{BOT_TOKEN}"
+        _info = bot.get_webhook_info()
+        if _info.url != _target:
+            bot.remove_webhook()
+            time.sleep(1)
+            ok = bot.set_webhook(url=_target)
+            print(f"Webhook auto-set to service URL: {ok}", flush=True)
+        else:
+            print("Webhook already correct", flush=True)
+    except Exception as e:
+        print(f"Webhook auto-set failed: {e}", flush=True)
+
+threading.Thread(target=_auto_set_webhook, daemon=True).start()
+
 @app.route('/set_webhook')
 def manual_set_webhook():
     if not session.get('admin'):
