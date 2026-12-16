@@ -416,8 +416,12 @@ def fetch_orders_page(chat_id, page=0, filter_type="all"):
     user = get_cached_user(chat_id) or {}
     curr = user.get("currency", "BDT")
     
+    # Tolerant uid match: legacy/mixed records may store uid as str,
+    # or under user_id. Match every variant so history never hides orders.
+    _uid_variants = [{"uid": chat_id}, {"uid": str(chat_id)},
+                     {"user_id": chat_id}, {"user_id": str(chat_id)}]
     if filter_type == "drip":
-        query = {"uid": chat_id}
+        query = {"$or": _uid_variants}
         total_orders = scheduled_col.count_documents(query)
         
         if total_orders == 0:
@@ -427,13 +431,15 @@ def fetch_orders_page(chat_id, page=0, filter_type="all"):
         page_orders = list(scheduled_col.find(query).sort("_id", -1).skip(start).limit(3))
         title = "💧 **YOUR DRIP-FEEDS**"
     else:
-        query = {"uid": chat_id}
-        if filter_type == "subs": 
-            query["is_sub"] = True
+        if filter_type == "subs":
+            query = {"$and": [{"$or": _uid_variants}, {"is_sub": True}]}
         else:
-            query["is_sub"] = {"$ne": True}
-            query["is_drip_child"] = {"$ne": True} 
-            
+            # "All Orders" must show EVERY order: normal, subscription and
+            # drip-feed child orders alike. Previously is_sub/is_drip_child
+            # orders were excluded, so a placed order could be invisible
+            # here ("No orders found") while status updates still arrived.
+            query = {"$or": _uid_variants}
+
         total_orders = orders_col.count_documents(query)
         if total_orders == 0:
             return "📭 No orders found." if filter_type == "all" else "📭 No active subscriptions found.", None
@@ -498,6 +504,8 @@ def fetch_orders_page(chat_id, page=0, filter_type="all"):
             p_bar, delivered = generate_progress_bar(remains, qty)
             
             txt += f"🆔 `{o.get('oid', 'N/A')}` | 💰 `{fmt_curr(o.get('cost', 0), curr)}`\n"
+            if o.get("is_drip_child"):
+                txt += "💧 Drip-Feed order\n"
             if o.get("is_sub"):
                 txt += f"👤 Target: {escape_md(str(o.get('username', 'N/A')))}\n"
                 txt += f"📸 Posts: {o.get('posts', 0)} | Qty/Post: {qty}\n"

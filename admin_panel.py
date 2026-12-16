@@ -302,7 +302,9 @@ def panel_context(request):
             query['status'] = ostatus
         if oq:
             if oq.isdigit():
-                query['$or'] = [{'oid': int(oq)}, {'uid': int(oq)}]
+                query['$or'] = [{'oid': int(oq)}, {'oid': oq},
+                                {'uid': int(oq)}, {'uid': oq},
+                                {'user_id': int(oq)}, {'user_id': oq}]
             else:
                 query['link'] = {'$regex': oq, '$options': 'i'}
         try:
@@ -489,7 +491,9 @@ def register_admin_panel(app):
                         if isinstance(v, datetime) else str(v)
                         if isinstance(v, ObjectId) else v)
                     for k, v in doc.items()}
-        orders = [clean(o) for o in orders_col.find({'uid': uid})
+        orders = [clean(o) for o in orders_col.find(
+            {'$or': [{'uid': uid}, {'uid': str(uid)},
+                     {'user_id': uid}, {'user_id': str(uid)}]})
                   .sort('_id', -1).limit(20)]
         deps = [clean(d) for d in deposits_col.find({'uid': uid})
                 .sort('date', -1).limit(20)]
