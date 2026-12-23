@@ -677,12 +677,41 @@ def _daily_jobs():
             if now.hour == 3 and last_backup != now.date():
                 last_backup = now.date()
                 logging.info(f"Mongo backup: {backup_mongo()}")
-            # low provider balance (main + provider2), checked hourly-ish
-            for label, url, key in [('Main', None, None),
-                                    ('Provider2', PROVIDER2_URL, PROVIDER2_KEY)]:
+            # Low provider balance, checked hourly but alerted at most once
+            # per provider per 24h (cooldown persisted in MongoDB so restarts
+            # do not re-alert). Re-alert early only if the balance drops
+            # another $1+; reset once it recovers above the threshold.
+            # Provider2 is checked only when separately configured — an
+            # unconfigured Provider2 must never fall back to the main account.
+            _providers = [('Main', None, None)]
+            if PROVIDER2_URL and PROVIDER2_KEY:
+                _providers.append(('Provider2', PROVIDER2_URL, PROVIDER2_KEY))
+            _alert_state = (config_col.find_one({'_id': 'low_balance_alerts'})
+                            or {}).get('providers', {})
+            _state_changed = False
+            for label, url, key in _providers:
                 bal = api.get_provider_balance(url, key)
-                if bal is not None and bal < LOW_BALANCE_USD:
+                if bal is None:
+                    continue
+                if bal >= LOW_BALANCE_USD:
+                    if label in _alert_state:
+                        del _alert_state[label]
+                        _state_changed = True
+                    continue
+                _prev = _alert_state.get(label) or {}
+                _last_at = _prev.get('at') or 0
+                _last_bal = _prev.get('bal')
+                _due = (time.time() - _last_at >= 86400
+                        or _last_bal is None
+                        or bal <= _last_bal - 1)
+                if _due:
                     alert_admin(f'⚠️ **LOW PROVIDER BALANCE** ({label}): ${bal:.2f}')
+                    _alert_state[label] = {'at': time.time(), 'bal': bal}
+                    _state_changed = True
+            if _state_changed:
+                config_col.update_one(
+                    {'_id': 'low_balance_alerts'},
+                    {'$set': {'providers': _alert_state}}, upsert=True)
         except Exception as e:
             logging.error(f'features daily jobs: {e}')
         time.sleep(3600)
