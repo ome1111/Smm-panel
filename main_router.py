@@ -16,7 +16,7 @@ from config import *
 import api
 from utils import (escape_md, get_settings, get_currency_rates, fmt_curr,
                    get_cached_user, clear_cached_user, check_spam, check_maintenance,
-                   get_cached_services, calculate_price, clean_service_name, strip_provider_brand,
+                   get_cached_services, search_services, refresh_services_from_api, calculate_price, clean_service_name, strip_provider_brand,
                    identify_platform, detect_platform_from_link, generate_progress_bar,
                    get_user_tier, main_menu, check_sub, create_cryptomus_payment,
                    create_coinpayments_payment, create_nowpayments_payment, create_payeer_payment, BASE_URL)
@@ -73,6 +73,53 @@ def clear_user_session(uid):
         redis_client.delete(f"session_{uid}")
     except Exception:
         pass
+
+def send_search_results(uid, query):
+    """Smart Search shared by the menu button and direct messages.
+
+    Typing a service ID or keyword straight after /start (no button tap)
+    must search too, as it did before. If the cached catalogue is empty
+    (sync not finished / cache lost), fetch live from the provider once
+    instead of wrongly answering 'No related services found.'
+    """
+    services = get_cached_services()
+    if not services:
+        try:
+            services = refresh_services_from_api()
+        except Exception as e:
+            logging.error(f"Search live service fetch failed: {e}")
+    if not services:
+        return bot.send_message(uid, "⏳ **API Syncing...** Services are loading, please try again in a few seconds.", parse_mode="Markdown")
+    hidden = get_settings().get("hidden_services", [])
+    exact, results = search_services(query, services, hidden)
+    if not exact and not results:
+        # Miss may be a stale cache (provider added/renumbered services
+        # since the 12h sync). One live recheck, at most every 10 min.
+        try:
+            if redis_client.set("lock_search_live_refresh", "1", nx=True, ex=600):
+                fresh = refresh_services_from_api(existing=services)
+                if fresh:
+                    services = get_cached_services() or fresh
+                    exact, results = search_services(query, services, hidden)
+        except Exception as e:
+            logging.error(f"Search live refresh failed: {e}")
+    if exact:
+        sid = exact.get('service', '0')
+        markup = types.InlineKeyboardMarkup().add(
+            types.InlineKeyboardButton("ℹ️ Order Now", callback_data=f"INFO|{sid}"))
+        safe_name = escape_md(clean_service_name(exact.get('name')))
+        return bot.send_message(uid, f"✅ **Found:** ID:{sid} | {safe_name}",
+                                reply_markup=markup, parse_mode="Markdown")
+    if not results:
+        return bot.send_message(uid, "❌ No related services found.\nTry a Service ID (e.g. 476) or a keyword (e.g. Instagram).")
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for s in results:
+        safe_name = escape_md(clean_service_name(s.get('name'))[:25])
+        markup.add(types.InlineKeyboardButton(
+            f"⚡ ID:{s.get('service', '0')} | {safe_name}",
+            callback_data=f"INFO|{s.get('service', '0')}"))
+    return bot.send_message(uid, "🔍 **Top Results:**", reply_markup=markup, parse_mode="Markdown")
+
 
 # ==========================================
 # 3. FORCE SUB, REFERRAL & START LOGIC
@@ -997,6 +1044,11 @@ def universal_router(message):
                     markup.add(types.InlineKeyboardButton(f"📁 {strip_provider_brand(cat)[:35]}", callback_data=f"CAT|{idx}|0|all"))
                 return bot.send_message(uid, f"✨ **Magic Link Detected!**\n📍 Platform: **{escape_md(platform)}**\n📂 Choose Category for your link:", reply_markup=markup, parse_mode="Markdown", disable_web_page_preview=True)
 
+    # Direct search: typing a Service ID / keyword with no active step
+    # (e.g. straight after /start, without tapping Smart Search) searches.
+    if step == "":
+        return send_search_results(uid, text)
+
     # 🔥 NEW: Auto Bulk Generator Logic
     if step == "awaiting_auto_bulk_link":
         if not re.match(r'^(https?://t\.me/).+/\d+$', text, re.IGNORECASE):
@@ -1378,22 +1430,7 @@ def universal_router(message):
 
     elif step == "awaiting_search":
         clear_user_session(uid)
-        query = text.lower()
-        services = get_cached_services()
-        hidden = get_settings().get("hidden_services", [])
-        if query.isdigit():
-            s = next((x for x in services if str(x.get('service', '0')) == query and query not in hidden), None)
-            if s: 
-                markup = types.InlineKeyboardMarkup().add(types.InlineKeyboardButton("ℹ️ Order Now", callback_data=f"INFO|{query}"))
-                safe_name = escape_md(clean_service_name(s.get('name')))
-                return bot.send_message(uid, f"✅ **Found:** {safe_name}", reply_markup=markup, parse_mode="Markdown")
-        results = [s for s in services if str(s.get('service', '0')) not in hidden and (query in str(s.get('name', '')).lower() or query in str(s.get('category', '')).lower())][:10]
-        if not results: return bot.send_message(uid, "❌ No related services found.")
-        markup = types.InlineKeyboardMarkup(row_width=1)
-        for s in results: 
-            safe_name = escape_md(clean_service_name(s.get('name'))[:25])
-            markup.add(types.InlineKeyboardButton(f"⚡ ID:{s.get('service', '0')} | {safe_name}", callback_data=f"INFO|{s.get('service', '0')}"))
-        return bot.send_message(uid, f"🔍 **Top Results:**", reply_markup=markup, parse_mode="Markdown")
+        return send_search_results(uid, text)
 
 # 🔥 PRE-DEDUCT BALANCE TO PREVENT DOUBLE SPEND
 @bot.callback_query_handler(func=lambda c: c.data in ["PLACE_ORD", "PLACE_BULK"])

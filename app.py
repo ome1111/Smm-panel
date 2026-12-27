@@ -49,6 +49,19 @@ def health_check():
     """Render uses this to verify if the app is running properly and bind the port."""
     return "OK", 200
 
+
+@app.route('/health/services')
+def health_services():
+    """Counts-only sync diagnostic (no credentials, no catalogue dump).
+
+    Compares provider API count vs stored vs searchable, and whether one
+    service ID (default 476) exists at each stage.
+    """
+    sid = request.args.get('sid', '476')
+    if not re.fullmatch(r'[A-Za-z0-9_\-]{1,32}', sid or ''):
+        sid = '476'
+    return jsonify(utils.service_sync_status(sid)), 200
+
 # ==========================================
 # 1. WEBHOOK FAST ENGINE (10x Speed & Memory Leak Fixed)
 # ==========================================

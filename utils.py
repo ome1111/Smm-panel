@@ -223,10 +223,11 @@ def auto_sync_services_cron():
                         if _new:
                             __import__('features').announce_new_services(_new)
                 except Exception: pass
-                try: redis_client.setex("services_cache", 43200, json.dumps(combined_res))
-                except Exception: pass
-                config_col.update_one({"_id": "api_cache"}, {"$set": {"data": combined_res, "time": time.time()}}, upsert=True)
-                logging.info(f"✅ Successfully synced {len(combined_res)} services (Hybrid Mode).")
+                combined_res, _dropped = store_services_cache(
+                    combined_res, api_count=len(main_res))
+                logging.info(f"✅ Successfully synced {len(combined_res)} services "
+                             f"(Hybrid Mode, API returned {len(main_res)}, "
+                             f"dropped {_dropped} duplicate/invalid).")
                 
                 time.sleep(43200)
                 continue
@@ -461,7 +462,9 @@ def get_cached_services(include_disabled=False):
         if cached:
             data = json.loads(cached)
     except Exception: pass
-    if data is None:
+    if not data:
+        # An empty cached list is a miss, not a real catalogue: fall
+        # through to MongoDB instead of hiding every service.
         cache = config_col.find_one({"_id": "api_cache"})
         data = cache.get('data', []) if cache else []
         if data:
@@ -477,6 +480,171 @@ def get_cached_services(include_disabled=False):
             return [s for s in data if str(s.get('service')) not in disabled]
     except Exception: pass
     return data
+
+def _service_id_key(value):
+    """Normalise a service ID for comparison (476, '476', '0476', 476.0)."""
+    text = str(value).strip().lower()
+    if text.endswith('.0') and text[:-2].isdigit():
+        text = text[:-2]
+    if text.isdigit():
+        return str(int(text))
+    return text
+
+
+def search_services(query, services, hidden=None, limit=10):
+    """Search services by exact ID first, then keyword.
+
+    Returns (exact_service_or_None, [keyword_results]).
+    IDs may be stored as int or str and hidden IDs may be either type,
+    so every comparison is normalised instead of relying on raw types.
+    """
+    q = str(query or '').strip().lower()
+    q = re.sub(r'^(?:#|id\s*[:#]?\s*)', '', q).strip()
+    if not q:
+        return None, []
+    hidden_keys = {_service_id_key(h) for h in (hidden or [])}
+    visible = [s for s in (services or [])
+               if _service_id_key(s.get('service', '')) not in hidden_keys]
+    q_key = _service_id_key(q)
+    for s in visible:
+        if _service_id_key(s.get('service', '')) == q_key:
+            return s, []
+    words = [w for w in re.split(r'\s+', q) if w]
+    scored = []
+    for s in visible:
+        sid = str(s.get('service', '')).lower()
+        name = str(s.get('name', '')).lower()
+        cat = str(s.get('category', '')).lower()
+        hay = f"{sid} {name} {cat}"
+        if all(w in hay for w in words):
+            score = 0
+            if q in name:
+                score += 4
+            if name.startswith(q):
+                score += 2
+            if q in cat:
+                score += 1
+            if q.isdigit() and q in sid:
+                score += 3
+            scored.append((-score, sid, s))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return None, [s for _, _, s in scored[:limit]]
+
+
+def dedupe_services(services):
+    """Drop entries without a service ID and duplicate IDs (int/str safe).
+
+    Returns (unique_services, dropped_count). Nothing else is filtered:
+    no category/platform/disabled filtering happens during sync.
+    """
+    seen, unique, dropped = set(), [], 0
+    for srv in services or []:
+        if not isinstance(srv, dict) or srv.get('service') in (None, ''):
+            dropped += 1
+            continue
+        key = _service_id_key(srv.get('service'))
+        if key in seen:
+            dropped += 1
+            continue
+        seen.add(key)
+        unique.append(srv)
+    return unique, dropped
+
+
+def store_services_cache(services, api_count=None):
+    services, dropped = dedupe_services(services)
+    try:
+        redis_client.setex("services_cache", 43200, json.dumps(services))
+    except Exception:
+        pass
+    config_col.update_one({"_id": "api_cache"},
+                          {"$set": {"data": services, "time": time.time()}},
+                          upsert=True)
+    try:
+        config_col.update_one(
+            {"_id": "service_sync_meta"},
+            {"$set": {"api_count": api_count, "stored_count": len(services),
+                      "dropped_duplicates_or_invalid": dropped,
+                      "synced_at": time.time()}},
+            upsert=True)
+    except Exception:
+        pass
+    return services, dropped
+
+
+def refresh_services_from_api(existing=None):
+    """Fetch the full provider catalogue now and store it.
+
+    External-panel services already in the store (ext_* IDs) are kept.
+    Returns the stored list, or [] if the provider returned nothing usable
+    (the previous store is left untouched in that case).
+    """
+    live = api.get_services()
+    if not isinstance(live, list) or not live:
+        return []
+    ext = [s for s in (existing or [])
+           if str(s.get('service', '')).startswith('ext_')]
+    stored, _ = store_services_cache(list(live) + ext, api_count=len(live))
+    return stored
+
+
+def service_sync_status(sid='476'):
+    """Counts-only diagnostic: provider API vs stored vs searchable.
+
+    Never returns credentials or the full catalogue. Result cached 5 min
+    so repeated checks do not hammer the provider API.
+    """
+    cache_key = f"services_diag_cache_{sid}"
+    try:
+        cached = redis_client.get(cache_key)
+        if cached:
+            return json.loads(cached)
+    except Exception:
+        pass
+    stored = get_cached_services(include_disabled=True) or []
+    searchable_all = get_cached_services() or []
+    hidden = {_service_id_key(h)
+              for h in get_settings().get("hidden_services", [])}
+    searchable = [s for s in searchable_all
+                  if _service_id_key(s.get('service', '')) not in hidden]
+    key = _service_id_key(sid)
+    api_count, api_has = None, None
+    try:
+        live = api.get_services()
+        if isinstance(live, list):
+            api_count = len(live)
+            api_has = any(_service_id_key(s.get('service', '')) == key
+                          for s in live if isinstance(s, dict))
+    except Exception:
+        pass
+    meta = {}
+    try:
+        meta = config_col.find_one({"_id": "service_sync_meta"}) or {}
+    except Exception:
+        pass
+    result = {
+        "sid_checked": str(sid),
+        "api_count": api_count,
+        "api_has_sid": api_has,
+        "stored_count": len(stored),
+        "stored_has_sid": any(_service_id_key(s.get('service', '')) == key
+                              for s in stored),
+        "searchable_count": len(searchable),
+        "searchable_has_sid": any(
+            _service_id_key(s.get('service', '')) == key for s in searchable),
+        "hidden_count": len(hidden),
+        "disabled_count": max(0, len(stored) - len(searchable_all)),
+        "last_sync_api_count": meta.get("api_count"),
+        "last_sync_stored_count": meta.get("stored_count"),
+        "last_sync_dropped": meta.get("dropped_duplicates_or_invalid"),
+        "last_synced_at": meta.get("synced_at"),
+    }
+    try:
+        redis_client.setex(cache_key, 300, json.dumps(result))
+    except Exception:
+        pass
+    return result
+
 
 def calculate_price(base_rate, user_spent, user_custom_discount=0.0, sid=None):
     s = get_settings()
