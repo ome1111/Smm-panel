@@ -1,5 +1,6 @@
 import re
 import math
+import hashlib
 import random
 import json
 import logging
@@ -16,7 +17,7 @@ from config import *
 import api
 from utils import (escape_md, get_settings, get_currency_rates, fmt_curr,
                    get_cached_user, clear_cached_user, check_spam, check_maintenance,
-                   get_cached_services, search_services, refresh_services_from_api, deposit_action_token, calculate_price, clean_service_name, strip_provider_brand,
+                   get_cached_services, search_services, refresh_services_from_api, deposit_action_token, calculate_price, clean_service_name, strip_provider_brand, get_service_overrides,
                    identify_platform, detect_platform_from_link, generate_progress_bar,
                    get_user_tier, main_menu, check_sub, create_cryptomus_payment,
                    create_coinpayments_payment, create_nowpayments_payment, create_payeer_payment, BASE_URL)
@@ -40,6 +41,38 @@ def safe_edit_message(text, chat_id, message_id, reply_markup=None, parse_mode="
     except Exception as e:
         if "message is not modified" not in str(e).lower():
             logging.error(f"Edit Message Error: {e}")
+
+def _notify(uid, text, **kwargs):
+    """Best-effort Telegram send: a notification failure must never raise
+    into money logic (it previously triggered refunds of placed orders)."""
+    try:
+        bot.send_message(uid, text, **kwargs)
+    except Exception as e:
+        logging.warning(f"notify to {uid} failed: {e}")
+
+
+def _service_blocked(sid):
+    """True if the service is admin-hidden or admin-disabled."""
+    sid = str(sid)
+    if sid in {str(h) for h in get_settings().get("hidden_services", [])}:
+        return True
+    return bool((get_service_overrides().get(sid) or {}).get('disabled'))
+
+
+def _require_sub(uid):
+    """check_sub gate for confirm callbacks; sends join prompt if blocked."""
+    if check_sub(uid):
+        return True
+    markup = types.InlineKeyboardMarkup()
+    for ch in get_settings().get("channels", []):
+        markup.add(types.InlineKeyboardButton(
+            "📢 Join Channel", url=f"https://t.me/{ch.replace('@','')}"))
+    markup.add(types.InlineKeyboardButton("🟢 VERIFY ACCOUNT 🟢",
+                                          callback_data="CHECK_SUB"))
+    _notify(uid, "🛑 **ACCESS RESTRICTED**\nবট ব্যবহার করতে আপনাকে প্রথমে নিচের চ্যানেলগুলোতে জয়েন করতে হবে।",
+            reply_markup=markup, parse_mode="Markdown")
+    return False
+
 
 # ==========================================
 # 🔥 REDIS SESSION & LOCK MANAGER
@@ -133,20 +166,27 @@ def process_new_user_bonuses(uid):
     
     if s.get('welcome_bonus_active') and not user.get("welcome_paid"):
         w_bonus = float(s.get('welcome_bonus', 0.0))
+        # Atomic guard on the flag: concurrent /start + VERIFY taps can
+        # only credit the welcome bonus once.
+        _upd = {"$set": {"welcome_paid": True}}
         if w_bonus > 0:
-            users_col.update_one({"_id": uid}, {"$inc": {"balance": w_bonus}, "$set": {"welcome_paid": True}})
+            _upd["$inc"] = {"balance": w_bonus}
+        _r = users_col.update_one(
+            {"_id": uid, "welcome_paid": {"$ne": True}}, _upd)
+        if _r.modified_count:
             clear_cached_user(uid)
-            try: bot.send_message(uid, f"🎁 **WELCOME BONUS!**\nCongratulations! You received `${w_bonus}` just for verifying your account.", parse_mode="Markdown")
-            except Exception: pass
-        else:
-            users_col.update_one({"_id": uid}, {"$set": {"welcome_paid": True}})
-            clear_cached_user(uid)
-            
+            if w_bonus > 0:
+                _notify(uid, f"🎁 **WELCOME BONUS!**\nCongratulations! You received `${w_bonus}` just for verifying your account.", parse_mode="Markdown")
+
     if user.get("ref_by") and not user.get("ref_paid"):
         ref_bonus = float(s.get("ref_bonus", 0.0))
-        users_col.update_one({"_id": uid}, {"$set": {"ref_paid": True}}) 
+        _r = users_col.update_one(
+            {"_id": uid, "ref_paid": {"$ne": True}},
+            {"$set": {"ref_paid": True}})
+        if not _r.modified_count:
+            return  # referral bonus already claimed concurrently
         clear_cached_user(uid)
-        
+
         if ref_bonus > 0:
             users_col.update_one({"_id": user["ref_by"]}, {"$inc": {"balance": ref_bonus, "ref_earnings": ref_bonus}})
             clear_cached_user(user["ref_by"])
@@ -380,9 +420,11 @@ def info_card(call):
     parts = call.data.split("|")
     sid = "|".join(parts[1:]) 
     
+    if _service_blocked(sid):
+        return bot.send_message(call.message.chat.id, "❌ Service unavailable at the moment. Try again.")
     services = get_cached_services()
     s = next((x for x in services if str(x.get('service', '0')) == str(sid)), None)
-    if not s: 
+    if not s:
         return bot.send_message(call.message.chat.id, "❌ Service unavailable at the moment. Try again.")
     
     user = get_cached_user(call.message.chat.id) or {}
@@ -614,9 +656,17 @@ def process_instant_refill(call):
         oid = int(call.data.split("|")[1])
     except ValueError:
         return bot.answer_callback_query(call.id, "❌ Invalid Order ID.", show_alert=True)
-        
+
+    uid = call.message.chat.id
+    order = orders_col.find_one(
+        {"oid": oid, "is_shadow": {"$ne": True},
+         "$or": [{"uid": uid}, {"uid": str(uid)},
+                 {"user_id": uid}, {"user_id": str(uid)}]})
+    if not order:
+        return bot.answer_callback_query(
+            call.id, "❌ Order not found.", show_alert=True)
     res = api.send_refill(oid)
-    if res and 'refill' in res: bot.answer_callback_query(call.id, f"✅ Auto-Refill Triggered! Task ID: {res['refill']}", show_alert=True)
+    if isinstance(res, dict) and 'refill' in res: bot.answer_callback_query(call.id, f"✅ Auto-Refill Triggered! Task ID: {res['refill']}", show_alert=True)
     else: bot.answer_callback_query(call.id, "❌ Refill not available or requested too early.", show_alert=True)
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("MYORD|"))
@@ -632,15 +682,28 @@ def my_orders_pagination(call):
 @bot.callback_query_handler(func=lambda c: c.data == "REDEEM_POINTS")
 def redeem_points(call):
     if is_button_locked(call.from_user.id, call.id): return
-    u = get_cached_user(call.message.chat.id) or {}
-    pts = u.get("points", 0)
+    uid = call.message.chat.id
+    u = users_col.find_one({"_id": uid}) or {}
+    pts = int(u.get("points", 0) or 0)
     s = get_settings()
-    rate = s.get("points_to_usd_rate", 1000)
-    if pts < rate: return bot.answer_callback_query(call.id, f"❌ Minimum {rate} Points required to redeem.", show_alert=True)
-    reward = pts / float(rate)
-    users_col.update_one({"_id": call.message.chat.id}, {"$inc": {"balance": reward}, "$set": {"points": 0}})
-    clear_cached_user(call.message.chat.id)
-    bot.answer_callback_query(call.id, f"✅ Redeemed {pts} Points for ${reward:.2f}!", show_alert=True)
+    try:
+        rate = int(s.get("points_to_usd_rate", 1000))
+    except Exception:
+        rate = 1000
+    if rate <= 0 or pts < rate:
+        return bot.answer_callback_query(call.id, f"❌ Minimum {rate} Points required to redeem.", show_alert=True)
+    # Redeem whole multiples only; the points>=needed guard makes a
+    # double-tap / concurrent redeem credit exactly once and keeps any
+    # remainder points instead of wiping them with $set 0.
+    needed = (pts // rate) * rate
+    reward = needed / float(rate)
+    _r = users_col.update_one(
+        {"_id": uid, "points": {"$gte": needed}},
+        {"$inc": {"balance": reward, "points": -needed}})
+    if not _r.modified_count:
+        return bot.answer_callback_query(call.id, "❌ Points already redeemed.", show_alert=True)
+    clear_cached_user(uid)
+    bot.answer_callback_query(call.id, f"✅ Redeemed {needed} Points for ${reward:.2f}!", show_alert=True)
     try: bot.delete_message(call.message.chat.id, call.message.message_id)
     except Exception: pass
 
@@ -789,10 +852,33 @@ def checkout(pre_checkout_query):
 def got_payment(message):
     payload = message.successful_payment.invoice_payload
     if payload.startswith("dep_"):
-        amt_usd = float(payload.split("_")[1])
+        try:
+            amt_usd = float(payload.split("_")[1])
+        except Exception:
+            return
+        if not math.isfinite(amt_usd) or amt_usd <= 0:
+            return
         uid = message.chat.id
-        
-        users_col.update_one({"_id": uid}, {"$inc": {"balance": amt_usd}})
+        # Dedupe on the Telegram charge id (hashed: claim_trx uppercases,
+        # charge ids are case-sensitive) so a redelivered update cannot
+        # credit twice. Fail-closed like other money paths.
+        charge_id = (getattr(message.successful_payment,
+                             'telegram_payment_charge_id', '')
+                     or getattr(message.successful_payment,
+                                'provider_payment_charge_id', ''))
+        if charge_id:
+            claim_key = "STARS:" + hashlib.sha256(
+                str(charge_id).encode()).hexdigest()
+            if not __import__('features').claim_trx(
+                    claim_key, uid, 'stars', fail_closed=True):
+                logging.warning(f"duplicate Stars payment ignored uid={uid}")
+                return
+        users_col.update_one(
+            {"_id": uid}, {"$inc": {"balance": amt_usd},
+                           "$setOnInsert": {"spent": 0.0, "points": 0,
+                                            "currency": "BDT",
+                                            "joined": datetime.now()}},
+            upsert=True)
         clear_cached_user(uid)
         
         try: bot.send_message(uid, f"✅ **STARS DEPOSIT SUCCESS!**\nAmount: `${amt_usd:.2f}` has been securely added to your wallet.", parse_mode="Markdown")
@@ -1100,7 +1186,15 @@ def universal_router(message):
             s = next((x for x in services if str(x.get('service', '0')) == str(sid)), None)
             
             if not s: return bot.send_message(uid, "❌ Service Not Found! সঠিক সার্ভিস আইডি দিন।")
-            
+            try:
+                _mn, _mx = int(s.get('min', 0)), int(s.get('max', 9999999))
+            except Exception:
+                _mn, _mx = 0, 9999999
+            if not (_mn <= qty <= _mx):
+                return bot.send_message(uid, "❌ **QUANTITY OUT OF RANGE!**\n" +
+                    __import__('features').quantity_help(_mn, _mx, qty=qty),
+                    parse_mode="Markdown")
+
             base_link = session_data.get("temp_base_link")
             last_id = session_data.get("temp_last_id")
             count = session_data.get("temp_post_count")
@@ -1164,7 +1258,7 @@ def universal_router(message):
                     
             usd_to_add = entry['amt'] / bdt_rate
             
-            if not __import__('features').claim_trx(user_trx, uid, method_name):
+            if not __import__('features').claim_trx(user_trx, uid, method_name, fail_closed=True):
                 return bot.send_message(uid, "❌ **DUPLICATE TRX ID!** This transaction was already used.", parse_mode="Markdown")
             config_col.update_one({"_id": "transactions", "valid_list.trx": user_trx}, {"$set": {"valid_list.$.status": "used", "valid_list.$.user": uid}})
             users_col.update_one({"_id": uid}, {"$inc": {"balance": usd_to_add}})
@@ -1359,6 +1453,17 @@ def universal_router(message):
             if _qty < 1: raise ValueError
         except ValueError:
             return bot.send_message(uid, "⚠️ Quantity must be a positive number.")
+        _srv = next((x for x in get_cached_services()
+                     if str(x.get('service', '0')) == str(session_data.get("temp_sid"))), None)
+        if _srv:
+            try:
+                _mn, _mx = int(_srv.get('min', 0)), int(_srv.get('max', 9999999))
+            except Exception:
+                _mn, _mx = 0, 9999999
+            if not (_mn <= _qty <= _mx):
+                return bot.send_message(uid, "❌ **QUANTITY OUT OF RANGE!**\n" +
+                    __import__('features').quantity_help(_mn, _mx, qty=_qty),
+                    parse_mode="Markdown")
         update_user_session(uid, {"step": "awaiting_sub_delay", "temp_qty": _qty})
         bot.send_message(uid, "⏱️ **Delay (minutes) before delivery starts?** (e.g. 15):", parse_mode="Markdown")
 
@@ -1383,7 +1488,7 @@ def universal_router(message):
             if u.get('balance', 0) < cost: 
                 return bot.send_message(uid, f"❌ **INSUFFICIENT FUNDS!**\nNeed: `{fmt_curr(cost, curr)}`", parse_mode="Markdown")
             
-            update_user_session(uid, {"draft": {"sid": sid, "username": username, "posts": posts, "qty": qty, "delay": delay, "cost": cost, "type": "sub"}, "step": ""})
+            update_user_session(uid, {"draft": {"sid": sid, "username": username, "posts": posts, "qty": qty, "qty_total": total_qty, "delay": delay, "cost": cost, "type": "sub"}, "step": ""})
             markup = types.InlineKeyboardMarkup().add(types.InlineKeyboardButton("✅ START SUBSCRIPTION", callback_data="PLACE_ORD"), types.InlineKeyboardButton("❌ CANCEL", callback_data="CANCEL_ORD"))
             safe_user = escape_md(username)
             bot.send_message(uid, f"🔄 **SUBSCRIPTION PREVIEW**\n━━━━━━━━━━━━━━━━━━━━\n🆔 Service: `{sid}`\n👤 Target: {safe_user}\n📸 Posts: {posts}\n📦 Qty/Post: {qty}\n⏱️ Delay: {delay} mins\n💰 Estimated Total: `{fmt_curr(cost, curr)}`\n━━━━━━━━━━━━━━━━━━━━\nConfirm?", reply_markup=markup, parse_mode="Markdown")
@@ -1470,11 +1575,23 @@ def final_ord(call):
     if is_button_locked(call.from_user.id, call.id): return
     if check_maintenance(call.message.chat.id):
         return bot.answer_callback_query(call.id, "🚧 Maintenance mode is ON.")
-    bot.answer_callback_query(call.id)
-    
     uid = call.message.chat.id
+    if not _require_sub(uid):
+        return bot.answer_callback_query(
+            call.id, "🛑 Join the required channel(s) first.", show_alert=True)
+    bot.answer_callback_query(call.id)
+
     u = get_cached_user(uid) or {}
     session_data = get_user_session(uid)
+    # Hidden/disabled check at placement time (draft may be stale).
+    _draft_sids = []
+    if call.data == "PLACE_BULK":
+        _draft_sids = [d.get('sid') for d in (session_data.get('draft_bulk') or [])]
+    elif session_data.get('draft'):
+        _draft_sids = [session_data['draft'].get('sid')]
+    if any(_service_blocked(s) for s in _draft_sids if s is not None):
+        clear_user_session(uid)
+        return bot.send_message(uid, "❌ This service is no longer available. Please choose another service.")
     
     if call.data == "PLACE_BULK":
         drafts = session_data.get('draft_bulk')
@@ -1520,91 +1637,89 @@ def final_ord(call):
         order_executor.submit(process_order_background, uid, draft, call.message.message_id, cost)
 
 def process_bulk_background(uid, drafts, message_id, pre_deducted_cost):
+    """Place bulk rows; refund exactly the unplaced remainder, once.
+
+    A row counts as placed only after its order row is inserted, and all
+    notifications are best-effort: a Telegram send failure after orders
+    are recorded can never trigger a (second) refund."""
+    success_count = 0
+    successful_cost = 0.0
+    points_earned = 0
+    settled = False
     try:
-        success_count = 0
-        successful_cost = 0
-        points_earned = 0
         s = get_settings()
-        
         for d in drafts:
             time.sleep(0.5)
-            res, _provider, _routed_sid = __import__('features').place_order_routed(
-                d['sid'], link=d['link'], quantity=d['qty'])
-            if res and 'order' in res:
-                success_count += 1
-                successful_cost += d['cost']
-                
-                try:
-                    cost_val = float(d.get('cost', 0))
-                    pts_rate = float(s.get("points_per_usd", 100))
-                    pts = int(cost_val * pts_rate)
-                except (ValueError, TypeError):
-                    pts = 0
-                    
-                points_earned += pts
+            try:
+                res, _provider, _routed_sid = __import__('features').place_order_routed(
+                    d['sid'], link=d['link'], quantity=d['qty'])
+            except Exception as e:
+                logging.error(f"Bulk row place error: {e}")
+                continue
+            if isinstance(res, dict) and res.get('order'):
                 orders_col.insert_one({"oid": res['order'], "uid": uid, "sid": _routed_sid, "provider": _provider, "link": d['link'], "qty": d['qty'], "cost": d['cost'], "status": "pending", "date": datetime.now()})
-                
-        refund_amount = pre_deducted_cost - successful_cost
-        update_query = {"$inc": {"spent": successful_cost, "points": points_earned}}
-        if refund_amount > 0:
-            update_query["$inc"]["balance"] = refund_amount
-            
-        users_col.update_one({"_id": uid}, update_query)
-        clear_cached_user(uid)
-        
-        try: bot.delete_message(uid, message_id)
-        except Exception: pass
-        bot.send_message(uid, f"✅ **BULK PROCESS COMPLETE!**\n━━━━━━━━━━━━━━━━━━━━\n📦 Successful: {success_count} / {len(drafts)}\n💰 Cost: `${successful_cost:.3f}`\n🎁 Points Earned: `+{points_earned}`\n🔄 Refunded: `${refund_amount:.3f}`", parse_mode="Markdown")
-
-# main_router.py - process_bulk_background এর except ব্লকটি এভাবে পাল্টে দিন:
+                success_count += 1
+                successful_cost += float(d['cost'])
+                try:
+                    points_earned += int(float(d.get('cost', 0)) * float(s.get("points_per_usd", 100)))
+                except (ValueError, TypeError):
+                    pass
     except Exception as e:
         logging.error(f"Bulk Process Error: {e}")
-        # শুধুমাত্র অসফল অর্ডারগুলোর টাকা ফেরত দিন
-        refund_amount = pre_deducted_cost - successful_cost 
-        if refund_amount > 0:
-            users_col.update_one({"_id": uid}, {"$inc": {"balance": refund_amount}})
+    finally:
+        if not settled:
+            settled = True
+            refund_amount = round(pre_deducted_cost - successful_cost, 10)
+            update_query = {"$inc": {"spent": successful_cost, "points": points_earned}}
+            if refund_amount > 0:
+                update_query["$inc"]["balance"] = refund_amount
+            try:
+                users_col.update_one({"_id": uid}, update_query)
+                clear_cached_user(uid)
+            except Exception as e:
+                logging.error(f"Bulk settle error uid={uid}: {e}")
+    refund_amount = round(pre_deducted_cost - successful_cost, 10)
+    try: bot.delete_message(uid, message_id)
+    except Exception: pass
+    _notify(uid, f"✅ **BULK PROCESS COMPLETE!**\n━━━━━━━━━━━━━━━━━━━━\n📦 Successful: {success_count} / {len(drafts)}\n💰 Cost: `${successful_cost:.3f}`\n🎁 Points Earned: `+{points_earned}`\n🔄 Refunded: `${max(refund_amount, 0):.3f}`", parse_mode="Markdown")
+
 
 def process_order_background(uid, draft, message_id, deducted_cost):
+    """Place one order. Notifications are best-effort (_notify); the
+    outer handler refunds only if no order was recorded and no refund
+    has already been issued, so a send failure can never double-refund
+    or refund a live provider order."""
+    recorded = False
+    refunded = False
     try:
         s = get_settings()
         points_earned = int(float(draft['cost']) * float(s.get("points_per_usd", 100)))
         o_type = draft.get("type", "normal")
         u = get_cached_user(uid) or {}
-        
+
         if u.get('shadow_banned'):
             fake_oid = random.randint(100000, 999999)
+            insert_data = {"oid": fake_oid, "uid": uid, "sid": draft['sid'], "cost": draft['cost'], "status": "pending", "date": datetime.now(), "is_shadow": True}
+            if o_type == "sub": insert_data.update({"is_sub": True, "username": draft['username'], "posts": draft['posts'], "qty": draft['qty'], "qty_total": draft.get('qty_total') or draft['posts'] * draft['qty']})
+            else: insert_data.update({"link": draft.get('link'), "qty": draft.get('total_qty', draft.get('qty'))})
+            orders_col.insert_one(insert_data)
+            recorded = True
             users_col.update_one({"_id": uid}, {"$inc": {"spent": deducted_cost, "points": points_earned}})
             clear_cached_user(uid)
-            
-            insert_data = {"oid": fake_oid, "uid": uid, "sid": draft['sid'], "cost": draft['cost'], "status": "pending", "date": datetime.now(), "is_shadow": True}
-            if o_type == "sub": insert_data.update({"is_sub": True, "username": draft['username'], "posts": draft['posts'], "qty": draft['qty']})
-            else: insert_data.update({"link": draft.get('link'), "qty": draft.get('total_qty', draft.get('qty'))})
-            
-            orders_col.insert_one(insert_data)
             try: bot.delete_message(uid, message_id)
             except Exception: pass
-            bot.send_message(uid, f"✅ **Order Placed Successfully!**\n🆔 Order ID: `{fake_oid}`\n🎁 Points Earned: `+{points_earned}`", parse_mode="Markdown")
-
-
-            
-            try:
-                link_or_user = draft.get('link') or draft.get('username') or 'N/A'
-                bot.send_message(ADMIN_ID, f"👻 **NEW SHADOW ORDER!** (Fake)\n━━━━━━━━━━━━━━━━━━━━\n👤 User ID: `{uid}`\n🆔 Order ID: `{fake_oid}`\n🚀 Service ID: `{draft['sid']}`\n🔗 Link/Target: {link_or_user}\n💰 Cost: `${draft['cost']:.3f}`", parse_mode="Markdown")
-            except Exception: pass
-
+            _notify(uid, f"✅ **Order Placed Successfully!**\n🆔 Order ID: `{fake_oid}`\n🎁 Points Earned: `+{points_earned}`", parse_mode="Markdown")
+            link_or_user = draft.get('link') or draft.get('username') or 'N/A'
+            _notify(ADMIN_ID, f"👻 **NEW SHADOW ORDER!** (Fake)\n━━━━━━━━━━━━━━━━━━━━\n👤 User ID: `{uid}`\n🆔 Order ID: `{fake_oid}`\n🚀 Service ID: `{draft['sid']}`\n🔗 Link/Target: {link_or_user}\n💰 Cost: `${draft['cost']:.3f}`", parse_mode="Markdown")
             proof_ch = s.get('proof_channel', '')
             if proof_ch:
                 masked_id = f"***{str(uid)[-4:]}"
-                user_currency = u.get("currency", "BDT")
-                formatted_cost = fmt_curr(draft['cost'], user_currency)
-                channel_post = f"```text\n╔════ 🟢 𝗡𝗘𝗪 𝗢𝗥𝗗𝗘𝗥 ════╗\n║ 👤 𝗜𝗗: {masked_id}\n║ 🚀 𝗦𝗲𝗿𝘃𝗶𝗰𝗲 𝗜𝗗: {draft['sid']}\n║ 💵 𝗖𝗼𝘀𝘁: {formatted_cost}\n╚════════════════════╝\n```"
-                try: bot.send_message(proof_ch, channel_post, parse_mode="Markdown")
-                except Exception: pass
+                formatted_cost = fmt_curr(draft['cost'], u.get("currency", "BDT"))
+                _notify(proof_ch, f"```text\n╔════ 🟢 𝗡𝗘𝗪 𝗢𝗥𝗗𝗘𝗥 ════╗\n║ 👤 𝗜𝗗: {masked_id}\n║ 🚀 𝗦𝗲𝗿𝘃𝗶𝗰𝗲 𝗜𝗗: {draft['sid']}\n║ 💵 𝗖𝗼𝘀𝘁: {formatted_cost}\n╚════════════════════╝\n```", parse_mode="Markdown")
             return
 
         if o_type == "drip":
             cost_per_run = float(draft['cost']) / float(draft['runs'])
-            
             scheduled_col.insert_one({
                 "uid": uid,
                 "sid": draft['sid'],
@@ -1615,74 +1730,66 @@ def process_order_background(uid, draft, message_id, deducted_cost):
                 "interval": draft['interval'],
                 "cost_per_run": cost_per_run,
                 "status": "active",
-                "next_run": datetime.now(), 
-                "locked": False
+                "next_run": datetime.now(),
+                "locked": False,
+                "attempts": 0
             })
-            
+            recorded = True
             users_col.update_one({"_id": uid}, {"$inc": {"spent": deducted_cost, "points": points_earned}})
             clear_cached_user(uid)
-            
             try: bot.delete_message(uid, message_id)
             except Exception: pass
-            bot.send_message(uid, f"✅ **Auto-Repeat (Drip-Feed) Started!**\nআপনার অর্ডারটি আমাদের সিস্টেমে শিডিউল করা হয়েছে। প্রতি {draft['interval']} মিনিট পরপর {draft['qty']} কোয়ান্টিটি করে মোট {draft['runs']} বার স্বয়ংক্রিয়ভাবে অর্ডার পাঠানো হবে।\n🎁 Points Earned: `+{points_earned}`", parse_mode="Markdown")
-
-            
-            try:
-                bot.send_message(ADMIN_ID, f"🔔 **NEW SCHEDULED ORDER!**\n👤 User: `{uid}`\n🚀 Service: `{draft['sid']}`\n🔗 Link: {draft['link']}\n📦 Setup: {draft['qty']} x {draft['runs']} runs (Every {draft['interval']} mins)", parse_mode="Markdown")
-            except Exception: pass
-            
+            _notify(uid, f"✅ **Auto-Repeat (Drip-Feed) Started!**\nআপনার অর্ডারটি আমাদের সিস্টেমে শিডিউল করা হয়েছে। প্রতি {draft['interval']} মিনিট পরপর {draft['qty']} কোয়ান্টিটি করে মোট {draft['runs']} বার স্বয়ংক্রিয়ভাবে অর্ডার পাঠানো হবে।\n🎁 Points Earned: `+{points_earned}`", parse_mode="Markdown")
+            _notify(ADMIN_ID, f"🔔 **NEW SCHEDULED ORDER!**\n👤 User: `{uid}`\n🚀 Service: `{draft['sid']}`\n🔗 Link: {draft['link']}\n📦 Setup: {draft['qty']} x {draft['runs']} runs (Every {draft['interval']} mins)", parse_mode="Markdown")
             return
-            
-        elif o_type == "sub":
+
+        if o_type == "sub":
             res, _provider, _routed_sid = __import__('features').place_order_routed(
                 draft['sid'], username=draft['username'], min=draft['qty'],
                 max=draft['qty'], posts=draft['posts'], delay=draft['delay'])
         else:
             res, _provider, _routed_sid = __import__('features').place_order_routed(
                 draft['sid'], link=draft['link'], quantity=draft['qty'])
-        
-        if res and 'order' in res:
+
+        if isinstance(res, dict) and res.get('order'):
+            insert_data = {"oid": res['order'], "uid": uid, "sid": _routed_sid, "provider": _provider, "cost": draft['cost'], "status": "pending", "date": datetime.now()}
+            if o_type == "sub": insert_data.update({"is_sub": True, "username": draft['username'], "posts": draft['posts'], "qty": draft['qty'], "qty_total": draft.get('qty_total') or draft['posts'] * draft['qty']})
+            else: insert_data.update({"link": draft['link'], "qty": draft.get('total_qty', draft['qty'])})
+            orders_col.insert_one(insert_data)
+            recorded = True
             users_col.update_one({"_id": uid}, {"$inc": {"spent": deducted_cost, "points": points_earned}})
             clear_cached_user(uid)
-            
-            insert_data = {"oid": res['order'], "uid": uid, "sid": _routed_sid, "provider": _provider, "cost": draft['cost'], "status": "pending", "date": datetime.now()}
-            if o_type == "sub": insert_data.update({"is_sub": True, "username": draft['username'], "posts": draft['posts'], "qty": draft['qty']})
-            else: insert_data.update({"link": draft['link'], "qty": draft.get('total_qty', draft['qty'])})
-            
-            orders_col.insert_one(insert_data)
             try: bot.delete_message(uid, message_id)
             except Exception: pass
-            bot.send_message(uid, f"✅ **Order Placed Successfully!**\n🆔 Order ID: `{res['order']}`\n🎁 Points Earned: `+{points_earned}`", parse_mode="Markdown")
-
-            
-            try:
-                link_or_user = draft.get('link') or draft.get('username') or 'N/A'
-                bot.send_message(ADMIN_ID, f"🔔 **NEW ORDER RECEIVED!**\n━━━━━━━━━━━━━━━━━━━━\n👤 User ID: `{uid}`\n🆔 Order ID: `{res['order']}`\n🚀 Service ID: `{draft['sid']}`\n🔗 Link/Target: {link_or_user}\n💰 Cost: `${draft['cost']:.3f}`", parse_mode="Markdown")
-            except Exception: pass
-
+            _notify(uid, f"✅ **Order Placed Successfully!**\n🆔 Order ID: `{res['order']}`\n🎁 Points Earned: `+{points_earned}`", parse_mode="Markdown")
+            link_or_user = draft.get('link') or draft.get('username') or 'N/A'
+            _notify(ADMIN_ID, f"🔔 **NEW ORDER RECEIVED!**\n━━━━━━━━━━━━━━━━━━━━\n👤 User ID: `{uid}`\n🆔 Order ID: `{res['order']}`\n🚀 Service ID: `{draft['sid']}`\n🔗 Link/Target: {link_or_user}\n💰 Cost: `${draft['cost']:.3f}`", parse_mode="Markdown")
             proof_ch = s.get('proof_channel', '')
             if proof_ch:
                 masked_id = f"***{str(uid)[-4:]}"
-                user_currency = u.get("currency", "BDT")
-                formatted_cost = fmt_curr(draft['cost'], user_currency)
-                channel_post = f"```text\n╔════ 🟢 𝗡𝗘𝗪 𝗢𝗥𝗗𝗘𝗥 ════╗\n║ 👤 𝗜𝗗: {masked_id}\n║ 🚀 𝗦𝗲𝗿𝘃𝗶𝗰𝗲 𝗜𝗗: {draft['sid']}\n║ 💵 𝗖𝗼𝘀𝘁: {formatted_cost}\n╚════════════════════╝\n```"
-                try: bot.send_message(proof_ch, channel_post, parse_mode="Markdown")
-                except Exception: pass
+                formatted_cost = fmt_curr(draft['cost'], u.get("currency", "BDT"))
+                _notify(proof_ch, f"```text\n╔════ 🟢 𝗡𝗘𝗪 𝗢𝗥𝗗𝗘𝗥 ════╗\n║ 👤 𝗜𝗗: {masked_id}\n║ 🚀 𝗦𝗲𝗿𝘃𝗶𝗰𝗲 𝗜𝗗: {draft['sid']}\n║ 💵 𝗖𝗼𝘀𝘁: {formatted_cost}\n╚════════════════════╝\n```", parse_mode="Markdown")
         else:
+            # Provider rejected (or non-dict reply): refund once.
             users_col.update_one({"_id": uid}, {"$inc": {"balance": deducted_cost}})
+            refunded = True
             clear_cached_user(uid)
-            err_msg = escape_md(res.get('error', 'API Timeout') if res else 'API Timeout')
+            err_msg = escape_md(res.get('error', 'API Timeout') if isinstance(res, dict) else 'API Timeout')
             try: bot.delete_message(uid, message_id)
             except Exception: pass
-            bot.send_message(uid, f"❌ **API REJECTED THE ORDER!**\n\n**Reason:** `{err_msg}`\n\n_Your balance has been refunded._", parse_mode="Markdown")
+            _notify(uid, f"❌ **API REJECTED THE ORDER!**\n\n**Reason:** `{err_msg}`\n\n_Your balance has been refunded._", parse_mode="Markdown")
 
     except Exception as e:
         logging.error(f"Order Background Error: {e}")
-        users_col.update_one({"_id": uid}, {"$inc": {"balance": deducted_cost}})
-        clear_cached_user(uid)
-        try: bot.delete_message(uid, message_id)
-        except Exception: pass
-        bot.send_message(uid, "❌ **Internal Server Error!** Could not process order. Your balance has been refunded.", parse_mode="Markdown")
+        if not recorded and not refunded:
+            try:
+                users_col.update_one({"_id": uid}, {"$inc": {"balance": deducted_cost}})
+                clear_cached_user(uid)
+            except Exception as e2:
+                logging.error(f"Order refund failed uid={uid}: {e2}")
+            try: bot.delete_message(uid, message_id)
+            except Exception: pass
+            _notify(uid, "❌ **Internal Server Error!** Could not process order. Your balance has been refunded.", parse_mode="Markdown")
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "CANCEL_ORD")

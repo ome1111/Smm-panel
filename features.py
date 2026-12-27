@@ -4,7 +4,7 @@ features.py — additive feature pack for the SMM panel bot.
 Everything here degrades gracefully when its env config is absent.
 Existing behaviour is not replaced; new bot commands + admin routes only.
 """
-import os, re, json, time, random, logging, threading, traceback
+import os, re, json, time, secrets, logging, threading, traceback
 from urllib.parse import urlparse
 from datetime import datetime, timedelta
 
@@ -93,8 +93,12 @@ def rate_limited(uid, action, limit=10, window=60):
         return False
 
 # ---------------------------------------------------------------- payments
-def claim_trx(trx, uid, method=''):
-    """Atomically claim a TrxID. False = duplicate (already used)."""
+def claim_trx(trx, uid, method='', fail_closed=False):
+    """Atomically claim a TrxID. False = duplicate (already used).
+
+    Money-crediting callers pass fail_closed=True: a DB error then blocks
+    the credit instead of letting a possible duplicate through. The legacy
+    default stays fail-open only for non-crediting callers."""
     trx = str(trx).strip().upper()
     if not trx: return False
     try:
@@ -105,7 +109,7 @@ def claim_trx(trx, uid, method=''):
         return False
     except Exception as e:
         logging.error(f'claim_trx error: {e}')
-        return True  # DB hiccup: don't block a legit deposit
+        return not fail_closed
 
 def verify_payment(method, trx, amount):
     """True/False if a gateway verify hook is configured, else None (manual flow)."""
@@ -222,7 +226,7 @@ def log_admin_login(ip, ok):
     except Exception: pass
 
 def send_admin_otp():
-    code = f'{random.randint(100000, 999999)}'
+    code = f'{secrets.randbelow(900000) + 100000:06d}'
     try:
         redis_client.setex('admin_otp', 300, code)
         bot.send_message(ADMIN_ID, f'🔐 Admin panel login code: `{code}` (5 min)',
@@ -504,9 +508,9 @@ def place_order_routed(sid, **kwargs):
     logging.info(f"Routing order sid {original} -> {chosen['sid']} "
                  f"({chosen['provider']}, rate {chosen['rate']})")
     res = api.place_order(chosen['sid'], **kwargs)
-    if res and res.get('order'):
+    if isinstance(res, dict) and res.get('order'):
         return res, chosen['provider'], chosen['sid']
-    err = str((res or {}).get('error', ''))
+    err = str(res.get('error', '')) if isinstance(res, dict) else 'invalid provider response'
     if 'timeout' in err.lower():
         # ambiguous: order may exist on the cheap provider; do not double-place
         return res, chosen['provider'], chosen['sid']
@@ -759,6 +763,12 @@ def cmd_vip(message):
 
 @bot.callback_query_handler(func=lambda c: c.data == 'BUY_VIP')
 def cb_buy_vip(call):
+    if maintenance_block(call.message.chat.id):
+        return bot.answer_callback_query(call.id, '🚧 Maintenance mode is ON.')
+    if not utils.check_sub(call.message.chat.id):
+        return bot.answer_callback_query(
+            call.id, '🛑 Join the required channel(s) first, then tap VERIFY.',
+            show_alert=True)
     until, err = buy_vip(call.message.chat.id)
     bot.answer_callback_query(call.id, err or 'VIP activated!')
     if until:
@@ -796,7 +806,7 @@ def cmd_calc(message):
         return bot.send_message(uid, '❌ Service not found. Check the service ID.')
     u = utils.get_cached_user(uid) or {}
     rate = utils.calculate_price(srv.get('rate', 0), u.get('spent', 0),
-                                 effective_discount(u))
+                                 effective_discount(u), sid=srv.get('service'))
     qty = int(parts[2]); cost = rate * qty / 1000
     try:
         mn, mx = int(srv.get('min', 0)), int(srv.get('max', 9999999))
@@ -816,7 +826,8 @@ def cmd_cancel_order(message):
     if len(parts) < 2:
         return bot.send_message(uid, 'Usage: /cancelorder ORDER_ID')
     oid = int(parts[1]) if parts[1].isdigit() else parts[1]
-    order = orders_col.find_one({'oid': oid, 'uid': uid})
+    order = orders_col.find_one({'oid': oid, 'uid': uid,
+                                 'is_shadow': {'$ne': True}})
     if not order:
         return bot.send_message(uid, '❌ Order not found.')
     res = api.cancel_order(oid)
@@ -857,7 +868,7 @@ def cmd_mass_order(message):
             return bot.send_message(uid, f"❌ Service {r['sid']}: " +
                                     quantity_help(mn, mx, qty=r['qty']))
         rate = utils.calculate_price(srv.get('rate', 0), u.get('spent', 0),
-                                     effective_discount(u))
+                                     effective_discount(u), sid=srv.get('service'))
         r['cost'] = rate * r['qty'] / 1000; total += r['cost']; priced.append(r)
     _mass_drafts[uid] = {'rows': priced, 'total': total, 'ts': time.time()}
     mk = types.InlineKeyboardMarkup()
@@ -869,35 +880,72 @@ def cmd_mass_order(message):
 @bot.callback_query_handler(func=lambda c: c.data == 'MASS_CONFIRM')
 def cb_mass_confirm(call):
     uid = call.message.chat.id
+    if maintenance_block(uid):
+        return bot.answer_callback_query(call.id, '🚧 Maintenance mode is ON.')
+    if not utils.check_sub(uid):
+        return bot.answer_callback_query(
+            call.id, '🛑 Join the required channel(s) first, then tap VERIFY.',
+            show_alert=True)
     draft = _mass_drafts.pop(uid, None)
     if not draft or time.time() - draft['ts'] > 600:
         return bot.answer_callback_query(call.id, 'Expired. Send /massorder again.')
+    # Hidden/disabled services must not be orderable via a stale draft.
+    _hidden = {str(h) for h in utils.get_settings().get('hidden_services', [])}
+    _overrides = utils.get_service_overrides()
+    if any(str(r['sid']) in _hidden
+           or (_overrides.get(str(r['sid'])) or {}).get('disabled')
+           for r in draft['rows']):
+        return bot.answer_callback_query(
+            call.id, '❌ One of these services is no longer available.',
+            show_alert=True)
     total = draft['total']
     r = users_col.update_one({'_id': uid, 'balance': {'$gte': total}},
                              {'$inc': {'balance': -total, 'spent': total}})
     if r.modified_count == 0:
         return bot.answer_callback_query(call.id, 'Insufficient balance.')
     utils.clear_cached_user(uid)
-    placed, refund = 0, 0.0
-    for row in draft['rows']:
-        res, provider, routed_sid = place_order_routed(
-            row['sid'], link=row['link'], quantity=row['qty'])
-        if res and res.get('order'):
-            orders_col.insert_one({'oid': res['order'], 'uid': uid, 'sid': routed_sid,
-                                   'provider': provider,
-                                   'link': row['link'], 'qty': row['qty'],
-                                   'cost': row['cost'], 'status': 'pending',
-                                   'date': datetime.now()})
-            placed += 1
-        else:
-            refund += row['cost']
-    if refund:
-        users_col.update_one({'_id': uid},
-                             {'$inc': {'balance': refund, 'spent': -refund}})
-        utils.clear_cached_user(uid)
-    bot.answer_callback_query(call.id, f'{placed} orders placed.')
-    bot.send_message(uid, f'✅ Mass order done: {placed}/{len(draft["rows"])} placed'
-                          + (f', ${refund:.4f} refunded.' if refund else '.'))
+    placed, placed_cost, settled = 0, 0.0, False
+    try:
+        for row in draft['rows']:
+            try:
+                res, provider, routed_sid = place_order_routed(
+                    row['sid'], link=row['link'], quantity=row['qty'])
+            except Exception as e:
+                logging.error(f'mass order row failed: {e}')
+                continue
+            if isinstance(res, dict) and res.get('order'):
+                orders_col.insert_one(
+                    {'oid': res['order'], 'uid': uid, 'sid': routed_sid,
+                     'provider': provider, 'link': row['link'],
+                     'qty': row['qty'], 'cost': row['cost'],
+                     'status': 'pending', 'date': datetime.now()})
+                # Counted placed only after the order row is recorded.
+                placed += 1
+                placed_cost += row['cost']
+    except Exception as e:
+        logging.error(f'mass order loop failed: {e}')
+    finally:
+        # Refund exactly the unplaced remainder, once, whatever happened
+        # above (exception, non-dict provider reply, notification error).
+        refund = round(total - placed_cost, 10)
+        if refund > 0 and not settled:
+            settled = True
+            try:
+                users_col.update_one({'_id': uid},
+                                     {'$inc': {'balance': refund, 'spent': -refund}})
+                utils.clear_cached_user(uid)
+            except Exception as e:
+                logging.error(f'mass order refund failed uid={uid}: {e}')
+    refund = round(total - placed_cost, 10)
+    try:
+        bot.answer_callback_query(call.id, f'{placed} orders placed.')
+    except Exception:
+        pass
+    try:
+        bot.send_message(uid, f'✅ Mass order done: {placed}/{len(draft["rows"])} placed'
+                              + (f', ${refund:.4f} refunded.' if refund > 0 else '.'))
+    except Exception:
+        pass
 
 # ---------------------------------------------------------------- flask routes
 def register_routes(app):
@@ -949,9 +997,11 @@ def register_routes(app):
     @app.route('/admin_logins')
     def admin_logins():
         if 'admin' not in session: return redirect(url_for('login'))
+        from markupsafe import escape as _esc
         rows = list(admin_logins_col.find().sort('date', -1).limit(100))
         html = '<h2>Admin login log</h2>' + ''.join(
-            f"<p>{r.get('date')} — {r.get('ip')} — {'OK' if r.get('ok') else 'FAILED'}</p>"
+            f"<p>{_esc(r.get('date'))} — {_esc(r.get('ip'))} — "
+            f"{'OK' if r.get('ok') else 'FAILED'}</p>"
             for r in rows)
         return render_template_string(html)
 

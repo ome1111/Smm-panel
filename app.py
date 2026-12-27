@@ -40,7 +40,7 @@ app.secret_key = SECRET_KEY
 features.register_routes(app)
 admin_panel.register_admin_panel(app)
 app.config['SESSION_COOKIE_HTTPONLY'] = True
-app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_SAMESITE'] = 'Strict'
 app.config['SESSION_COOKIE_SECURE'] = True  # Render serves HTTPS
 app.config['PERMANENT_SESSION_LIFETIME'] = 60 * 60 * 12
 try:
@@ -626,9 +626,12 @@ def reset_monthly():
     return redirect(url_for('index'))
 
 def _deposit_link_authorised(uid, tid, action):
-    """Admin session OR the HMAC token the bot put in the Telegram link."""
-    if session.get('admin'):
-        return True
+    """The HMAC token the bot put in the Telegram link is ALWAYS required.
+
+    No session-only shortcut: these are GET links, so a logged-in admin
+    browser could otherwise be tricked into approving a deposit by
+    visiting an attacker-supplied URL (CSRF). Deciding from the panel
+    itself uses the POST /deposit_decide route instead."""
     return utils.verify_deposit_action_token(
         uid, tid, action, request.args.get('t', ''))
 
@@ -639,21 +642,21 @@ def approve_dep(uid, amt, tid):
     # and the link must be admin-session or bot-signed. (Previously any
     # user could approve their own deposit by opening this URL.)
     if not _deposit_link_authorised(uid, tid, 'approve'):
-        return "⛔ Unauthorized. Open this link from the admin Telegram message or log in to the panel.", 403
+        return "⛔ Unauthorized. Open this link from the admin Telegram message.", 403
     if admin_panel.decide_deposit_by_trx(uid, tid, 'approve'):
         admin_panel.audit('deposit_approve_telegram', f'uid={uid} trx={tid}', request.remote_addr)
         return "✅ Deposit Approved and user notified. You can close this window."
-    return "⚠️ No pending deposit found for this TrxID (already decided?). Decide it from the admin panel.", 404
+    return "⚠️ Not approved: no pending deposit for this TrxID, already decided, or TrxID already credited. Check the admin panel.", 404
 
 
 @app.route('/reject_dep/<int:uid>/<tid>')
 def reject_dep(uid, tid):
     if not _deposit_link_authorised(uid, tid, 'reject'):
-        return "⛔ Unauthorized. Open this link from the admin Telegram message or log in to the panel.", 403
+        return "⛔ Unauthorized. Open this link from the admin Telegram message.", 403
     if admin_panel.decide_deposit_by_trx(uid, tid, 'reject'):
         admin_panel.audit('deposit_reject_telegram', f'uid={uid} trx={tid}', request.remote_addr)
         return "❌ Deposit Rejected. User notified."
-    return "⚠️ No pending deposit found for this TrxID (already decided?).", 404
+    return "⚠️ Not rejected: no pending deposit for this TrxID (already decided?).", 404
 
 
 @app.route('/send_broadcast', methods=['POST'])
@@ -732,7 +735,7 @@ def refund_order(oid):
     o = admin_panel.refund_order_atomic(oid)
     if o:
         admin_panel.audit('order_refund', f"oid={oid} uid={o['uid']} cost={o.get('cost')}", request.remote_addr)
-        try: bot.send_message(o['uid'], f"💰 **ORDER REFUNDED!**\nOrder `{oid}` was refunded. `${o['cost']}` returned to your wallet.", parse_mode="Markdown")
+        try: bot.send_message(o['uid'], f"💰 **ORDER REFUNDED!**\nOrder `{oid}` was refunded. `${o.get('_refund_amount', o['cost'])}` returned to your wallet.", parse_mode="Markdown")
         except Exception: pass
     return redirect(url_for('index'))
 
@@ -793,7 +796,7 @@ def redis_action(action):
 # ==========================================
 # 8. LOCAL AUTO PAYMENT WEBHOOK API (For MacroDroid)
 # ==========================================
-@app.route('/api/add_transaction', methods=['POST', 'GET'])
+@app.route('/api/add_transaction', methods=['POST'])
 def add_transaction():
     # 🔥 FIX: Crash protection added by checking if request.json is actually present
     secret = request.args.get('secret') or (request.json.get('secret') if request.is_json and request.json else None)
@@ -840,13 +843,13 @@ def add_transaction():
     except Exception as e:
         logging.error(f"Local Auto Pay Error: {e}")
         logs_col.insert_one({"error": str(traceback.format_exc()), "source": "Local Auto Pay", "date": datetime.now()})
-        return jsonify({"status": "error", "msg": str(e)})
+        return jsonify({"status": "error", "msg": "Internal error"}), 500
 
 
 # ==========================================
 # 🔥 9. NEW: SMM PANEL WEBHOOK (Instant Status Sync)
 # ==========================================
-@app.route('/smm_webhook', methods=['POST', 'GET'])
+@app.route('/smm_webhook', methods=['POST'])
 def smm_webhook():
     """Order status webhook. The caller's claimed status is NEVER trusted:
     the real status/remains are fetched from the provider API, so a forged
@@ -870,22 +873,40 @@ def smm_webhook():
         res = api.check_order_status(oid_val)
         if not isinstance(res, dict) or not res.get('status'):
             return "OK", 200
-        new_status = str(res['status']).lower()
+        new_status = str(res['status']).strip().lower()
+        new_status = {'cancelled': 'canceled',
+                      'failed': 'fail'}.get(new_status, new_status)
         try:
             remains = float(res.get('remains', 0) or 0)
         except Exception:
             remains = 0.0
-        qty = float(o.get('qty', 0) or 0)
+        # Subscription orders: remains is against posts*qty (qty_total).
+        qty = float(o.get('qty_total') or o.get('qty', 0) or 0)
         remains = max(0.0, min(remains, qty)) if qty > 0 else 0.0
-        old_status = str(o.get('status', 'pending')).lower()
+        old_status = str(o.get('status', 'pending')).strip().lower()
+        old_status = {'cancelled': 'canceled',
+                      'failed': 'fail'}.get(old_status, old_status)
         if old_status == new_status:
+            # Persist fresh remains even when the status is unchanged.
+            orders_col.update_one({"_id": o["_id"]},
+                                  {"$set": {"remains": remains}})
             return "OK", 200
         if old_status in ('canceled', 'refunded', 'fail', 'completed', 'partial'):
             return "OK", 200  # terminal: never resurrect / re-refund
-        # Atomic transition guarded on the status we read.
+        cost = float(o.get('cost', 0) or 0)
+        already_refunded = float(o.get('refunded_amount', 0) or 0)
+        refund_due = 0.0
+        if new_status in ('canceled', 'refunded', 'fail'):
+            refund_due = max(0.0, cost - already_refunded)
+        elif new_status == 'partial' and remains > 0 and qty > 0:
+            refund_due = max(0.0, min(cost - already_refunded,
+                                      (remains / qty) * cost))
+        # Atomic transition guarded on the status we read; refunded_amount
+        # is tracked in the same update so no path can refund twice.
         o2 = orders_col.find_one_and_update(
             {"_id": o["_id"], "status": o.get('status')},
-            {"$set": {"status": new_status, "remains": remains}},
+            {"$set": {"status": new_status, "remains": remains},
+             "$inc": {"refunded_amount": refund_due}},
             return_document=ReturnDocument.AFTER)
         if not o2:
             return "OK", 200
@@ -899,22 +920,16 @@ def smm_webhook():
             pass
         u = utils.get_cached_user(o['uid'])
         curr = u.get("currency", "BDT") if u else "BDT"
-        cost = float(o.get('cost', 0) or 0)
-        if new_status in ('canceled', 'refunded', 'fail') and cost > 0:
+        if refund_due > 0:
             users_col.update_one({"_id": o['uid']},
-                                 {"$inc": {"balance": cost, "spent": -cost}})
+                                 {"$inc": {"balance": refund_due,
+                                           "spent": -refund_due}})
             utils.clear_cached_user(o['uid'])
             try:
-                bot.send_message(o['uid'], f"💰 **ORDER CANCELLED!**\nOrder `{o['oid']}` failed or canceled. `{utils.fmt_curr(cost, curr)}` has been added back to your balance.", parse_mode="Markdown")
-            except Exception:
-                pass
-        elif new_status == "partial" and remains > 0 and qty > 0 and cost > 0:
-            refund_amount = min(cost, (remains / qty) * cost)
-            users_col.update_one({"_id": o['uid']},
-                                 {"$inc": {"balance": refund_amount, "spent": -refund_amount}})
-            utils.clear_cached_user(o['uid'])
-            try:
-                bot.send_message(o['uid'], f"⚠️ **PARTIAL REFUND!**\nOrder `{o['oid']}` was partially completed. `{utils.fmt_curr(refund_amount, curr)}` refunded for {int(remains)} remaining quantity.", parse_mode="Markdown")
+                if new_status == "partial":
+                    bot.send_message(o['uid'], f"⚠️ **PARTIAL REFUND!**\nOrder `{o['oid']}` was partially completed. `{utils.fmt_curr(refund_due, curr)}` refunded for {int(remains)} remaining quantity.", parse_mode="Markdown")
+                else:
+                    bot.send_message(o['uid'], f"💰 **ORDER CANCELLED!**\nOrder `{o['oid']}` failed or canceled. `{utils.fmt_curr(refund_due, curr)}` has been added back to your balance.", parse_mode="Markdown")
             except Exception:
                 pass
         return "OK", 200
@@ -926,6 +941,28 @@ def smm_webhook():
 # ==========================================
 # 10. GLOBAL CRYPTO PAYMENT WEBHOOKS
 # ==========================================
+def _credit_gateway_deposit(gateway, trx, uid, amt):
+    """Atomically dedupe + credit a gateway IPN. False = duplicate.
+
+    The gateway-prefixed TrxID is claimed in used_trx (unique index,
+    fail-closed) BEFORE crediting, replacing the old check-then-push on
+    valid_list which two concurrent IPNs could both pass. The valid_list
+    push is kept afterwards purely as the admin-panel record."""
+    if not trx or amt <= 0:
+        return False
+    if not features.claim_trx(f"{gateway}:{trx}", uid, gateway,
+                              fail_closed=True):
+        return False
+    config_col.update_one(
+        {"_id": "transactions"},
+        {"$push": {"valid_list": {"trx": trx, "amt": amt,
+                                  "status": "used", "user": uid}}},
+        upsert=True)
+    users_col.update_one({"_id": uid}, {"$inc": {"balance": amt}})
+    utils.clear_cached_user(uid)
+    return True
+
+
 @app.route('/cryptomus_webhook', methods=['POST'])
 def cryptomus_webhook():
     """Cryptomus Auto-Payment IPN Listener"""
@@ -937,6 +974,8 @@ def cryptomus_webhook():
         except Exception: return "Invalid JSON", 400
         
         s = utils.get_settings()
+        if not s.get('cryptomus_active'):
+            return "Cryptomus disabled", 403
         api_key = s.get('cryptomus_api', '')
         if not api_key: return "Cryptomus not configured", 400
         
@@ -949,20 +988,18 @@ def cryptomus_webhook():
         encoded_data = base64.b64encode(json.dumps(dict_data, separators=(',', ':'), ensure_ascii=False).encode('utf-8')).decode('utf-8')
         expected_sign = hashlib.md5((encoded_data + api_key).encode('utf-8')).hexdigest()
         
-        if sign != expected_sign: return "Invalid signature", 400
+        if not hmac.compare_digest(str(sign), expected_sign):
+            return "Invalid signature", 400
         
         if dict_data.get('status') in ['paid', 'paid_over']:
-            uid = int(str(dict_data.get('order_id', '0')).split('_')[0]) 
+            if str(dict_data.get('currency', '')).upper() != 'USD':
+                return "Invalid currency", 400
+            uid = int(str(dict_data.get('order_id', '0')).split('_')[0])
             amt = float(dict_data.get('amount'))
             trx = dict_data.get('uuid')
-            
-            if config_col.find_one({"_id": "transactions", "valid_list.trx": trx}):
+            if not _credit_gateway_deposit('cryptomus', trx, uid, amt):
                 return "Already processed", 200
-                
-            config_col.update_one({"_id": "transactions"}, {"$push": {"valid_list": {"trx": trx, "amt": amt, "status": "used", "user": uid}}}, upsert=True)
-            users_col.update_one({"_id": uid}, {"$inc": {"balance": amt}})
-            utils.clear_cached_user(uid)
-            
+
             try: bot.send_message(uid, f"✅ **CRYPTOMUS DEPOSIT SUCCESS!**\nAmount: `${amt}` added to your wallet.", parse_mode="Markdown")
             except Exception: pass
             
@@ -974,13 +1011,15 @@ def cryptomus_webhook():
     except Exception as e:
         logging.error(f"Cryptomus Webhook Error: {e}")
         logs_col.insert_one({"error": str(traceback.format_exc()), "source": "Cryptomus", "date": datetime.now()})
-        return str(e), 500
+        return "Error", 500
 
 @app.route('/coinpayments_ipn', methods=['POST'])
 def coinpayments_ipn():
     """CoinPayments Auto-Payment IPN Listener"""
     try:
         s = utils.get_settings()
+        if not s.get('coinpayments_active'):
+            return "CoinPayments disabled", 403
         ipn_secret = s.get('coinpayments_priv', '')
         if not ipn_secret: return "CoinPayments not configured", 400
         
@@ -990,21 +1029,19 @@ def coinpayments_ipn():
         request_data = request.get_data()
         calculated_hmac = hmac.new(ipn_secret.encode('utf-8'), request_data, hashlib.sha512).hexdigest()
         
-        if hmac_header != calculated_hmac: return "Invalid HMAC", 400
+        if not hmac.compare_digest(str(hmac_header), calculated_hmac):
+            return "Invalid HMAC", 400
         
         status = int(request.form.get('status', -1))
-        if status >= 100 or status == 2: 
-            uid = int(request.form.get('custom', 0)) 
-            amt = float(request.form.get('amount1', 0)) 
+        if status >= 100 or status == 2:
+            if str(request.form.get('currency1', '')).upper() != 'USD':
+                return "Invalid currency", 400
+            uid = int(request.form.get('custom', 0))
+            amt = float(request.form.get('amount1', 0))
             trx = request.form.get('txn_id')
-            
-            if config_col.find_one({"_id": "transactions", "valid_list.trx": trx}):
+            if not _credit_gateway_deposit('coinpayments', trx, uid, amt):
                 return "Already processed", 200
-                
-            config_col.update_one({"_id": "transactions"}, {"$push": {"valid_list": {"trx": trx, "amt": amt, "status": "used", "user": uid}}}, upsert=True)
-            users_col.update_one({"_id": uid}, {"$inc": {"balance": amt}})
-            utils.clear_cached_user(uid)
-            
+
             try: bot.send_message(uid, f"✅ **COINPAYMENTS DEPOSIT SUCCESS!**\nAmount: `${amt}` added to your wallet.", parse_mode="Markdown")
             except Exception: pass
             
@@ -1016,13 +1053,15 @@ def coinpayments_ipn():
     except Exception as e:
         logging.error(f"CoinPayments Webhook Error: {e}")
         logs_col.insert_one({"error": str(traceback.format_exc()), "source": "CoinPayments", "date": datetime.now()})
-        return str(e), 500
+        return "Error", 500
 
 @app.route('/nowpayments_ipn', methods=['POST'])
 def nowpayments_ipn():
     """NowPayments Auto-Payment IPN Listener"""
     try:
         s = utils.get_settings()
+        if not s.get('nowpayments_active'):
+            return "NowPayments disabled", 403
         ipn_secret = s.get('nowpayments_ipn', '')
         if not ipn_secret: return "NowPayments IPN not configured", 400
         
@@ -1031,22 +1070,20 @@ def nowpayments_ipn():
         
         request_data = request.get_data()
         hmac_obj = hmac.new(ipn_secret.encode('utf-8'), request_data, hashlib.sha512)
-        if hmac_obj.hexdigest() != sig: return "Invalid signature", 400
+        if not hmac.compare_digest(hmac_obj.hexdigest(), str(sig)):
+            return "Invalid signature", 400
         
-        data = request.json
+        data = request.json or {}
         if data.get('payment_status') == 'finished':
+            if str(data.get('price_currency', '')).lower() != 'usd':
+                return "Invalid currency", 400
             order_id = data.get('order_id')
             uid = int(str(order_id).split('_')[0])
             amt = float(data.get('price_amount'))
             trx = str(data.get('payment_id'))
-            
-            if config_col.find_one({"_id": "transactions", "valid_list.trx": trx}):
+            if not _credit_gateway_deposit('nowpayments', trx, uid, amt):
                 return "Already processed", 200
-                
-            config_col.update_one({"_id": "transactions"}, {"$push": {"valid_list": {"trx": trx, "amt": amt, "status": "used", "user": uid}}}, upsert=True)
-            users_col.update_one({"_id": uid}, {"$inc": {"balance": amt}})
-            utils.clear_cached_user(uid)
-            
+
             try: bot.send_message(uid, f"✅ **NOWPAYMENTS DEPOSIT SUCCESS!**\nAmount: `${amt}` added to your wallet.", parse_mode="Markdown")
             except Exception: pass
             
@@ -1058,13 +1095,15 @@ def nowpayments_ipn():
     except Exception as e:
         logging.error(f"NowPayments Webhook Error: {e}")
         logs_col.insert_one({"error": str(traceback.format_exc()), "source": "NowPayments", "date": datetime.now()})
-        return str(e), 500
+        return "Error", 500
 
 @app.route('/payeer_ipn', methods=['POST'])
 def payeer_ipn():
     """Payeer Auto-Payment IPN Listener"""
     try:
         s = utils.get_settings()
+        if not s.get('payeer_active'):
+            return "Payeer disabled", 403
         secret = s.get('payeer_secret', '')
         if not secret: return "Payeer not configured", 400
         
@@ -1084,7 +1123,10 @@ def payeer_ipn():
             ]
             sign_hash = hashlib.sha256(':'.join(arHash).encode('utf-8')).hexdigest().upper()
             
-            if request.form.get('m_sign') == sign_hash and request.form.get('m_status') == 'success':
+            if hmac.compare_digest(str(request.form.get('m_sign')), sign_hash) \
+                    and request.form.get('m_status') == 'success':
+                if str(request.form.get('m_curr', '')).upper() != 'USD':
+                    return "error", 400
                 order_id = request.form.get('m_orderid')
                 
                 # 🔥 Fix: Payeer User ID Extraction using Split instead of -3 index for better safety
@@ -1092,14 +1134,9 @@ def payeer_ipn():
                 
                 amt = float(request.form.get('m_amount'))
                 trx = request.form.get('m_operation_id')
-                
-                if config_col.find_one({"_id": "transactions", "valid_list.trx": trx}):
-                    return "Already processed", 200
-                    
-                config_col.update_one({"_id": "transactions"}, {"$push": {"valid_list": {"trx": trx, "amt": amt, "status": "used", "user": uid}}}, upsert=True)
-                users_col.update_one({"_id": uid}, {"$inc": {"balance": amt}})
-                utils.clear_cached_user(uid)
-                
+                if not _credit_gateway_deposit('payeer', trx, uid, amt):
+                    return "success", 200  # duplicate IPN: already credited
+
                 try: bot.send_message(uid, f"✅ **PAYEER DEPOSIT SUCCESS!**\nAmount: `${amt}` added to your wallet.", parse_mode="Markdown")
                 except Exception: pass
                 
@@ -1112,7 +1149,7 @@ def payeer_ipn():
     except Exception as e:
         logging.error(f"Payeer Webhook Error: {e}")
         logs_col.insert_one({"error": str(traceback.format_exc()), "source": "Payeer", "date": datetime.now()})
-        return str(e), 500
+        return "Error", 500
 
 if __name__ == '__main__':
     # Render assigns dynamic port on runtime

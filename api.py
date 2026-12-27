@@ -42,13 +42,30 @@ def get_external_services(url, key):
         return []
 
 def get_live_exchange_rates():
+    """Live rates, or None on any failure. Returning fallback defaults here
+    made the sync cron overwrite good stored live rates with 120/83."""
     try:
         r = session.get("https://api.exchangerate-api.com/v4/latest/USD", timeout=10)
-        data = r.json()
-        rates = data.get('rates', {})
-        return {"BDT": rates.get("BDT", 120), "INR": rates.get("INR", 83), "USD": 1}
-    except Exception:
-        return {"BDT": 120, "INR": 83, "USD": 1}
+        rates = r.json().get('rates', {})
+        bdt, inr = float(rates["BDT"]), float(rates["INR"])
+        if bdt <= 0 or inr <= 0:
+            return None
+        return {"BDT": bdt, "INR": inr, "USD": 1}
+    except Exception as e:
+        logging.error(f"Exchange rate fetch failed: {e}")
+        return None
+
+
+def _lookup_order(order_id):
+    """Stored order for an OID (int/str tolerant), or None.
+
+    Status/refill/cancel must never default an unknown OID to the main
+    panel: provider OIDs are not namespaced, so an unknown/shadow OID
+    could hit somebody else's real provider order."""
+    variants = [order_id, str(order_id)]
+    if str(order_id).isdigit():
+        variants.append(int(order_id))
+    return orders_col.find_one({"oid": {"$in": variants}})
 
 def place_order(service, link=None, quantity=None, username=None, min=None, max=None, posts=None, delay=None, runs=None, interval=None):
     str_sid = str(service)
@@ -122,9 +139,10 @@ def place_order(service, link=None, quantity=None, username=None, min=None, max=
 
 def check_order_status(order_id):
     try:
-        search_query = int(order_id) if str(order_id).isdigit() else order_id
-        order = orders_col.find_one({"oid": search_query})
-        sid = str(order.get("sid", "")) if order else ""
+        order = _lookup_order(order_id)
+        if not order or order.get("is_shadow"):
+            return {"error": "Order not found"}
+        sid = str(order.get("sid", ""))
         if sid.startswith("p2_"):
             return _p2_call('status', order_id)
         if sid.startswith("ext_"):
@@ -151,9 +169,10 @@ def check_order_status(order_id):
 
 def send_refill(order_id):
     try:
-        search_query = int(order_id) if str(order_id).isdigit() else order_id
-        order = orders_col.find_one({"oid": search_query})
-        sid = str(order.get("sid", "")) if order else ""
+        order = _lookup_order(order_id)
+        if not order or order.get("is_shadow"):
+            return {"error": "Order not found"}
+        sid = str(order.get("sid", ""))
         if sid.startswith("p2_"):
             return _p2_call('refill', order_id)
         if sid.startswith("ext_"):
@@ -197,9 +216,10 @@ def get_provider_balance(url=None, key=None):
 def cancel_order(order_id):
     """Ask provider to cancel. Refund happens via order-status sync on 'canceled'."""
     try:
-        search_query = int(order_id) if str(order_id).isdigit() else order_id
-        order = orders_col.find_one({"oid": search_query})
-        sid = str(order.get("sid", "")) if order else ""
+        order = _lookup_order(order_id)
+        if not order or order.get("is_shadow"):
+            return {"error": "Order not found"}
+        sid = str(order.get("sid", ""))
         if sid.startswith("p2_"):
             return _p2_call('cancel', order_id)
         if sid.startswith("ext_"):

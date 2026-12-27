@@ -56,9 +56,14 @@ def escape_md(text):
 BASE_URL = os.environ.get('RENDER_EXTERNAL_URL', 'https://smm-panel-g8ab.onrender.com')
 
 def get_currency_rates():
-    cached = redis_client.get("currency_rates")
-    if cached:
-        return json.loads(cached)
+    try:
+        cached = redis_client.get("currency_rates")
+        if cached:
+            rates = json.loads(cached)
+            if isinstance(rates, dict) and rates:
+                return rates
+    except Exception as e:
+        logging.warning(f"get_currency_rates redis error: {e}")
     return {"BDT": 120, "INR": 83, "USD": 1}
 
 def fmt_curr(usd_amount, curr_code="BDT"):
@@ -348,24 +353,45 @@ def auto_sync_orders_cron():
                     except Exception: continue
                     
                     if res and 'status' in res:
-                        new_status = str(res['status']).lower()
+                        new_status = str(res['status']).strip().lower()
                         # normalise provider spelling variants
                         new_status = {'cancelled': 'canceled',
                                       'failed': 'fail'}.get(new_status, new_status)
-                        old_status = str(o.get('status', '')).lower()
+                        old_status = str(o.get('status', '')).strip().lower()
+                        old_status = {'cancelled': 'canceled',
+                                      'failed': 'fail'}.get(old_status, old_status)
                         try:
                             remains = float(res.get('remains', 0) or 0)
                         except Exception:
                             remains = 0.0
-                        _qty0 = float(o.get('qty', 0) or 0)
+                        # Subscription remains is against posts*qty.
+                        _qty0 = float(o.get('qty_total') or o.get('qty', 0) or 0)
                         remains = max(0.0, min(remains, _qty0)) if _qty0 > 0 else 0.0
                         if new_status == old_status:
+                            # Persist fresh remains even if status unchanged.
+                            orders_col.update_one(
+                                {"_id": o["_id"]},
+                                {"$set": {"remains": remains}})
                             continue
+                        _cost0 = float(o.get('cost', 0) or 0)
+                        _already = float(o.get('refunded_amount', 0) or 0)
+                        _refund_due = 0.0
+                        if new_status in ('canceled', 'refunded', 'fail') \
+                                and old_status not in ('canceled', 'refunded',
+                                                       'fail', 'partial'):
+                            _refund_due = max(0.0, _cost0 - _already)
+                        elif new_status == 'partial' and old_status != 'partial' \
+                                and remains > 0 and _qty0 > 0:
+                            _refund_due = max(0.0, min(
+                                _cost0 - _already,
+                                (remains / _qty0) * _cost0))
                         # Atomic claim: only the worker that transitions the
-                        # order may refund it (no double-refund race).
+                        # order may refund it (no double-refund race), and
+                        # refunded_amount is tracked in the same update.
                         _claimed = orders_col.find_one_and_update(
                             {"_id": o["_id"], "status": o.get('status')},
-                            {"$set": {"status": new_status, "remains": remains}},
+                            {"$set": {"status": new_status, "remains": remains},
+                             "$inc": {"refunded_amount": _refund_due}},
                             return_document=ReturnDocument.AFTER)
                         if not _claimed:
                             continue
@@ -392,24 +418,17 @@ def auto_sync_orders_cron():
                             u = get_cached_user(o['uid'])
                             curr = u.get("currency", "BDT") if u else "BDT"
                             
-                            # ফুল রিফান্ড
-                            if new_status in ['canceled', 'refunded', 'fail'] and old_status not in ['canceled', 'refunded', 'fail', 'partial']:
-                                cost_str = fmt_curr(o['cost'], curr)
-                                users_col.update_one({"_id": o['uid']}, {"$inc": {"balance": o['cost'], "spent": -o['cost']}})
+                            # Refund exactly _refund_due (cost minus any
+                            # amount already refunded), computed pre-claim.
+                            if _refund_due > 0:
+                                users_col.update_one({"_id": o['uid']}, {"$inc": {"balance": _refund_due, "spent": -_refund_due}})
                                 clear_cached_user(o['uid'])
-                                try: bot.send_message(o['uid'], f"💰 **ORDER CANCELLED!**\nOrder `{o['oid']}` failed. `{cost_str}` has been refunded.", parse_mode="Markdown")
+                                try:
+                                    if new_status == "partial":
+                                        bot.send_message(o['uid'], f"⚠️ **PARTIAL REFUND!**\nOrder `{o['oid']}` was partially completed. `{fmt_curr(_refund_due, curr)}` refunded for {int(remains)} remaining quantity.", parse_mode="Markdown")
+                                    else:
+                                        bot.send_message(o['uid'], f"💰 **ORDER CANCELLED!**\nOrder `{o['oid']}` failed. `{fmt_curr(_refund_due, curr)}` has been refunded.", parse_mode="Markdown")
                                 except Exception: pass
-                                
-                            # পার্শিয়াল রিফান্ড (কতটুকু বাকি তার উপর ভিত্তি করে)
-                            elif new_status == "partial" and old_status != "partial":
-                                qty = float(o.get('qty', 1))
-                                if remains > 0 and qty > 0:
-                                    refund_amount = min(float(o['cost']), (remains / qty) * float(o['cost']))
-                                    refund_str = fmt_curr(refund_amount, curr)
-                                    users_col.update_one({"_id": o['uid']}, {"$inc": {"balance": refund_amount, "spent": -refund_amount}})
-                                    clear_cached_user(o['uid'])
-                                    try: bot.send_message(o['uid'], f"⚠️ **PARTIAL REFUND!**\nOrder `{o['oid']}` was partially completed. `{refund_str}` refunded for {int(remains)} remaining quantity.", parse_mode="Markdown")
-                                    except Exception: pass
 
                 except Exception as e:
                     logging.error(f"Orders Sync Inner Error: {e}")
@@ -558,8 +577,24 @@ def dedupe_services(services):
     return unique, dropped
 
 
+def _catalogue_shrink_blocked(new_count, prev_count):
+    """Pure guard: a sync returning <50% of a >100-service catalogue is
+    almost certainly a partial/provider error, not a real shrink."""
+    return prev_count > 100 and new_count < prev_count * 0.5
+
+
 def store_services_cache(services, api_count=None):
     services, dropped = dedupe_services(services)
+    try:
+        _prev = (config_col.find_one({"_id": "api_cache"}) or {}).get('data', [])
+    except Exception:
+        _prev = []
+    if _catalogue_shrink_blocked(len(services), len(_prev)):
+        logging.warning(
+            f"Service sync shrink guard: refusing to replace "
+            f"{len(_prev)} stored services with {len(services)} "
+            f"(<50%); keeping previous catalogue.")
+        return _prev, dropped
     try:
         redis_client.setex("services_cache", 43200, json.dumps(services))
     except Exception:
@@ -706,8 +741,15 @@ def calculate_price(base_rate, user_spent, user_custom_discount=0.0, sid=None):
     
     rate_w_profit = base * (1 + (profit / 100))
     final_rate = rate_w_profit * (1 - (total_disc / 100))
-    
-    return max(final_rate, 0.001)
+
+    # Floor: never sell below 10% of the provider rate, whatever the
+    # discount stack / margin settings say. (Discount is already capped
+    # at 90%, so this only bites on a negative margin.) A non-positive
+    # base rate cannot be floored; keep the display-safe minimum rather
+    # than raising into listing/sort callers.
+    if base > 0:
+        return max(final_rate, base * 0.1, 0.001)
+    return 0.001
 
 
 _PROVIDER_BRAND_RE = re.compile(
@@ -906,101 +948,131 @@ def create_payeer_payment(amount, order_id, merchant_id, secret_key):
 # ==========================================
 # 🔥 CUSTOM DRIP-FEED ENGINE (MONGODB ATOMIC LOCKING)
 # ==========================================
+DRIP_MAX_ATTEMPTS = 10
+
+
 def custom_drip_feed_cron():
     """
-    এই ফাংশনটি প্রতি ১ মিনিট পরপর ডাটাবেস চেক করবে।
-    MongoDB-এর Atomic Lock ব্যবহার করা হয়েছে, তাই Redis ছাড়াই 
-    একাধিক ওয়ার্কার ক্র্যাশ বা ডুপ্লিকেট অর্ডার প্লেস করবে না।
+    প্রতি ১ মিনিট পরপর ডাটাবেস চেক করে। MongoDB Atomic Lock ব্যবহার করা
+    হয়েছে, তাই একাধিক ওয়ার্কার ডুপ্লিকেট অর্ডার প্লেস করবে না।
+    A failing run retries with backoff (attempts*5 min) up to
+    DRIP_MAX_ATTEMPTS, then stops and refunds the remaining runs instead
+    of retrying every minute forever with the user's money held.
     """
-    # ফাংশনের ভেতরে ইমপোর্ট করা হচ্ছে যাতে Circular Import Error না হয়
     from loader import scheduled_col, orders_col, bot
     import api
-    
-    # বট স্টার্ট হওয়ার পর ১০ সেকেন্ড অপেক্ষা করবে, যাতে ডাটাবেস কানেকশন ঠিকমতো সেটেল হয়
+
     time.sleep(10)
-    
+
     while True:
         try:
             now = datetime.now()
-            
-            # MongoDB Atomic Lock: এমন অর্ডার খুঁজবে যার সময় হয়েছে এবং যা অন্য কোনো ওয়ার্কার লক করেনি
-            # find_one_and_update নিশ্চিত করে যে একই সময়ে ২টি ওয়ার্কার একই অর্ডার পাবে না
+            # Oldest-due first; atomic lock so two workers never share a task.
             task = scheduled_col.find_one_and_update(
                 {
                     "status": "active",
                     "next_run": {"$lte": now},
                     "$or": [
                         {"locked": {"$ne": True}},
-                        {"lock_expire": {"$lt": now}} # যদি কোনো ওয়ার্কার ক্র্যাশ করে, তবে ২ মিনিট পর লক খুলে যাবে
+                        {"lock_expire": {"$lt": now}}
                     ]
                 },
                 {"$set": {"locked": True, "lock_expire": now + timedelta(minutes=2)}},
+                sort=[("next_run", 1)],
                 return_document=ReturnDocument.AFTER
             )
-            
+
             if not task:
-                # যদি কোনো পেন্ডিং কাজ না থাকে, তবে ১ মিনিট ঘুমিয়ে থাকবে
                 time.sleep(60)
                 continue
-                
-            # --- আমরা টাস্ক পেয়েছি এবং এটি লকড! এবার মেইন প্যানেলে অর্ডার পাঠাব ---
+
             uid = task["uid"]
             sid = task["sid"]
             link = task["link"]
             qty = task["qty_per_run"]
-            
-            # মেইন প্যানেলে সিঙ্গেল অর্ডার প্লেস করা
-            res, _provider, _routed_sid = __import__('features').place_order_routed(
-                sid, link=link, quantity=qty)
-            
-            if res and 'order' in res:
-                # মেইন orders কালেকশনে সেভ করা (যাতে ইউজার তার অর্ডারে দেখতে পারে)
-                orders_col.insert_one({
-                    "oid": res['order'], 
-                    "uid": uid, 
-                    "sid": sid, 
-                    "link": link, 
-                    "qty": qty, 
-                    "cost": task.get('cost_per_run', 0), 
-                    "status": "pending", 
-                    "date": datetime.now(),
-                    "is_drip_child": True # এটি দিয়ে বোঝা যাবে যে এটি অটোমেটিক ড্রিপ-ফিড থেকে এসেছে
-                })
-                
-                runs_left = task.get("runs_left", 1) - 1
 
+            try:
+                res, _provider, _routed_sid = __import__('features').place_order_routed(
+                    sid, link=link, quantity=qty)
+            except Exception as e:
+                logging.error(f"Drip place_order error: {e}")
+                res = None
+
+            if isinstance(res, dict) and res.get('order'):
+                try:
+                    orders_col.insert_one({
+                        "oid": res['order'],
+                        "uid": uid,
+                        # Routed sid/provider, so status/refill/cancel go
+                        # to the panel that actually holds the order.
+                        "sid": _routed_sid,
+                        "provider": _provider,
+                        "link": link,
+                        "qty": qty,
+                        "cost": task.get('cost_per_run', 0),
+                        "status": "pending",
+                        "date": datetime.now(),
+                        "is_drip_child": True
+                    })
+                except Exception as e:
+                    logging.error(f"Drip child insert failed: {e}")
+
+                runs_left = task.get("runs_left", 1) - 1
                 if runs_left > 0:
-                    # 🔥 Interval কে int() দিয়ে র‍্যাপ করা হলো সেফটির জন্য
                     interval = int(task.get("interval", 15))
-                    next_run_time = now + timedelta(minutes=interval)
                     scheduled_col.update_one(
                         {"_id": task["_id"]},
-                        {"$set": {"runs_left": runs_left, "next_run": next_run_time, "locked": False}}
+                        {"$set": {"runs_left": runs_left,
+                                  "next_run": now + timedelta(minutes=interval),
+                                  "attempts": 0, "locked": False}}
                     )
                 else:
-                    # সবগুলো রান শেষ! স্ট্যাটাস কমপ্লিট করে দেওয়া
                     scheduled_col.update_one(
                         {"_id": task["_id"]},
-                        {"$set": {"runs_left": 0, "status": "completed", "locked": False}}
+                        {"$set": {"runs_left": 0, "status": "completed",
+                                  "attempts": 0, "locked": False}}
                     )
-                    # ইউজারকে মেসেজ দেওয়া
                     try:
                         bot.send_message(
-                            uid, 
-                            f"✅ **AUTO-ORDER COMPLETED!**\nআপনার `{link}` লিংকের সবগুলো ({task.get('runs_total', 1)} বার) অর্ডার সফলভাবে পাঠানো শেষ হয়েছে।", 
+                            uid,
+                            f"✅ **AUTO-ORDER COMPLETED!**\nআপনার `{link}` লিংকের সবগুলো ({task.get('runs_total', 1)} বার) অর্ডার সফলভাবে পাঠানো শেষ হয়েছে।",
                             parse_mode="Markdown"
                         )
-                    except Exception: 
+                    except Exception:
                         pass
-
-                        
             else:
-                # API ফেইল করলে লক আনলক করে দেওয়া, যাতে পরের মিনিটে আবার ট্রাই করে
-                scheduled_col.update_one({"_id": task["_id"]}, {"$set": {"locked": False}})
-                
+                attempts = int(task.get("attempts", 0) or 0) + 1
+                if attempts >= DRIP_MAX_ATTEMPTS:
+                    runs_left = int(task.get("runs_left", 0) or 0)
+                    refund = runs_left * float(task.get('cost_per_run', 0) or 0)
+                    scheduled_col.update_one(
+                        {"_id": task["_id"]},
+                        {"$set": {"status": "stopped", "runs_left": 0,
+                                  "attempts": attempts, "locked": False}})
+                    if refund > 0:
+                        users_col.update_one(
+                            {"_id": uid},
+                            {"$inc": {"balance": refund, "spent": -refund}})
+                        clear_cached_user(uid)
+                    try:
+                        bot.send_message(
+                            uid,
+                            f"❌ **DRIP-FEED STOPPED!**\nThe provider kept rejecting "
+                            f"this order ({attempts} attempts). Remaining "
+                            f"{runs_left} run(s) cancelled"
+                            + (f" and `${refund:.3f}` refunded." if refund > 0 else "."),
+                            parse_mode="Markdown")
+                    except Exception:
+                        pass
+                else:
+                    scheduled_col.update_one(
+                        {"_id": task["_id"]},
+                        {"$set": {"attempts": attempts, "locked": False,
+                                  "next_run": now + timedelta(minutes=attempts * 5)}})
+
         except Exception as e:
             logging.error(f"Custom Drip Feed Error: {e}")
-            time.sleep(30) # এরর হলে ৩০ সেকেন্ড অপেক্ষা করে আবার ট্রাই করবে
+            time.sleep(30)
 
 # থ্রেড চালু করা (Daemon=True দেওয়ার কারণে মেইন সার্ভার বন্ধ হলে এটিও নিজে থেকে বন্ধ হয়ে যাবে)
 threading.Thread(target=custom_drip_feed_cron, daemon=True).start()

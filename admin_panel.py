@@ -28,7 +28,10 @@ audit_col = db['audit_log']
 
 LOW_PROVIDER_BALANCE = features._f('LOW_PROVIDER_BALANCE',
                                    os.environ.get('LOW_BALANCE_ALERT_USD', 5))
-TERMINAL_ORDER = ('refunded', 'canceled', 'cancelled', 'fail', 'failed')
+# partial/completed are terminal for a FULL refund: a partial order has
+# already been refunded for its remains, a completed one delivered.
+TERMINAL_ORDER = ('refunded', 'canceled', 'cancelled', 'fail', 'failed',
+                  'partial', 'completed')
 
 
 def audit(action, details='', ip=''):
@@ -83,17 +86,42 @@ def _credit_deposit(dep):
 
 
 def decide_deposit(dep_id, action):
-    """Atomically transition a pending deposit. Returns (ok, dep_or_none)."""
+    """Atomically transition a pending deposit. Returns (ok, dep_or_none).
+
+    Approving first claims the TrxID globally (fail-closed): if the same
+    TrxID was already credited via auto-deposit, a gateway, or another
+    manual record/user, this approval is refused and nothing is credited;
+    the record stays pending so the admin can reject it explicitly."""
     try:
         oid = ObjectId(dep_id)
     except Exception:
         return False, None
+    if action == 'approve':
+        pending = deposits_col.find_one({'_id': oid, 'status': 'pending'})
+        if not pending:
+            return False, None
+        trx = str(pending.get('trx') or '').strip() or f'DEP-{oid}'
+        if not features.claim_trx(trx, pending['uid'],
+                                  str(pending.get('method') or 'manual'),
+                                  fail_closed=True):
+            logging.warning(
+                f"deposit approve refused: TrxID already claimed "
+                f"(uid={pending['uid']})")
+            return False, pending
     new_status = 'approved' if action == 'approve' else 'rejected'
     dep = deposits_col.find_one_and_update(
         {'_id': oid, 'status': 'pending'},
         {'$set': {'status': new_status, 'decided': datetime.now()}},
         return_document=ReturnDocument.AFTER)
     if not dep:
+        if action == 'approve':
+            # Lost a concurrent decide race after claiming: release the
+            # claim so the TrxID is not burned without a credit.
+            try:
+                features.used_trx_col.delete_one(
+                    {'trx': trx.strip().upper(), 'uid': pending['uid']})
+            except Exception:
+                pass
         return False, None
     if action == 'approve':
         _credit_deposit(dep)
@@ -109,32 +137,44 @@ def decide_deposit_by_trx(uid, trx, action):
     dep = deposits_col.find_one({'uid': int(uid), 'trx': str(trx),
                                  'status': 'pending'})
     if not dep:
-        # already decided (or unknown) -> never credit twice
-        return deposits_col.find_one({'uid': int(uid), 'trx': str(trx)}) is not None
+        # Already decided (or unknown): report the actual outcome, False,
+        # so the caller never shows a success message for a no-op.
+        return False
     ok, _ = decide_deposit(str(dep['_id']), action)
     return ok
 
 
 # ------------------------------------------------------------------ orders
 def refund_order_atomic(oid, new_status='refunded'):
-    """Transition a non-terminal order once and refund its cost.
-    Returns the order doc, or None if already terminal/missing."""
+    """Transition a non-terminal order once and refund what is left of its
+    cost (cost - refunded_amount already returned, e.g. a partial refund).
+    Partial/completed orders are terminal here. Returns the order doc
+    (with '_refund_amount'), or None if already terminal/missing/shadow."""
     try:
         oid_val = int(oid)
     except Exception:
         oid_val = oid
+    existing = orders_col.find_one({'oid': oid_val,
+                                    'is_shadow': {'$ne': True}})
+    if not existing:
+        return None
+    cost = float(existing.get('cost', 0) or 0)
+    already = float(existing.get('refunded_amount', 0) or 0)
+    refund_amt = max(0.0, cost - already)
     o = orders_col.find_one_and_update(
-        {'oid': oid_val, 'status': {'$nin': list(TERMINAL_ORDER)},
+        {'_id': existing['_id'], 'status': {'$nin': list(TERMINAL_ORDER)},
          'is_shadow': {'$ne': True}},
-        {'$set': {'status': new_status, 'refunded_at': datetime.now()}},
+        {'$set': {'status': new_status, 'refunded_at': datetime.now()},
+         '$inc': {'refunded_amount': refund_amt}},
         return_document=ReturnDocument.AFTER)
     if not o:
         return None
-    cost = float(o.get('cost', 0) or 0)
-    if cost > 0:
+    if refund_amt > 0:
         users_col.update_one({'_id': o['uid']},
-                             {'$inc': {'balance': cost, 'spent': -cost}})
+                             {'$inc': {'balance': refund_amt,
+                                       'spent': -refund_amt}})
         utils.clear_cached_user(o['uid'])
+    o['_refund_amount'] = refund_amt
     return o
 
 
@@ -399,6 +439,11 @@ def register_admin_panel(app):
             audit(f'deposit_{action}',
                   f"uid={dep['uid']} amt={dep['amt']} trx={dep.get('trx')}",
                   request.remote_addr)
+        elif action == 'approve' and dep:
+            # Refused: TrxID already claimed/credited elsewhere.
+            audit('deposit_approve_refused_duplicate_trx',
+                  f"uid={dep['uid']} trx={dep.get('trx')}",
+                  request.remote_addr)
         return _back('deposits')
 
     @app.route('/cancel_order_admin/<int:oid>', methods=['POST'])
@@ -406,6 +451,12 @@ def register_admin_panel(app):
         if not _admin():
             return redirect(url_for('login'))
         provider_note = ''
+        existing = orders_col.find_one({'oid': oid})
+        if not existing or existing.get('is_shadow') or \
+                str(existing.get('status', '')).strip().lower() in TERMINAL_ORDER:
+            # Never send a shadow/unknown OID to the provider: it could
+            # collide with a real provider order.
+            return _back('orders')
         try:
             res = api.cancel_order(oid)
             provider_note = 'provider accepted' if not (
@@ -421,7 +472,8 @@ def register_admin_panel(app):
                   f"oid={oid} uid={o['uid']} cost={o.get('cost')} {provider_note}",
                   request.remote_addr)
             _notify(o['uid'], f'❌ **ORDER CANCELLED!**\nOrder `{oid}` was '
-                              f'cancelled by admin. `${float(o.get("cost", 0)):.3f}` '
+                              f'cancelled by admin. '
+                              f'`${float(o.get("_refund_amount", o.get("cost", 0))):.3f}` '
                               f'refunded to your wallet.')
         return _back('orders')
 
