@@ -1,3 +1,4 @@
+import hmac
 """
 features.py — additive feature pack for the SMM panel bot.
 Everything here degrades gracefully when its env config is absent.
@@ -233,9 +234,17 @@ def send_admin_otp():
 
 def check_admin_otp(code):
     try:
+        attempts = redis_client.incr('admin_otp_attempts')
+        if attempts == 1:
+            redis_client.expire('admin_otp_attempts', 300)
+        if attempts > 5:
+            redis_client.delete('admin_otp')
+            return False
         saved = redis_client.get('admin_otp')
-        if saved and str(code).strip() == str(saved):
-            redis_client.delete('admin_otp'); return True
+        if saved and hmac.compare_digest(str(code).strip(), str(saved)):
+            redis_client.delete('admin_otp')
+            redis_client.delete('admin_otp_attempts')
+            return True
     except Exception: pass
     return False
 

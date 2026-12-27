@@ -176,7 +176,7 @@ def auto_sync_services_cron():
     """Hybrid Sync: main provider + Custom External APIs"""
     while True:
         try:
-            if not redis_client.set("lock_sync_services_running", "locked", nx=True, ex=43200):
+            if not redis_client.set("lock_sync_services_running", "locked", nx=True, ex=3600):
                 time.sleep(60)
                 continue
         except Exception:
@@ -229,7 +229,7 @@ def auto_sync_services_cron():
                              f"(Hybrid Mode, API returned {len(main_res)}, "
                              f"dropped {_dropped} duplicate/invalid).")
                 
-                time.sleep(43200)
+                time.sleep(3600)
                 continue
             else:
                 logging.warning("⚠️ Main API returned empty data. Retrying in 5 minutes...")
@@ -348,14 +348,28 @@ def auto_sync_orders_cron():
                     except Exception: continue
                     
                     if res and 'status' in res:
-                        new_status = res['status'].lower()
+                        new_status = str(res['status']).lower()
+                        # normalise provider spelling variants
+                        new_status = {'cancelled': 'canceled',
+                                      'failed': 'fail'}.get(new_status, new_status)
                         old_status = str(o.get('status', '')).lower()
-                        remains = res.get('remains', 0)
-                        
-
-
-                        update_data = {"status": new_status, "remains": remains}
-                        orders_col.update_one({"_id": o["_id"]}, {"$set": update_data})
+                        try:
+                            remains = float(res.get('remains', 0) or 0)
+                        except Exception:
+                            remains = 0.0
+                        _qty0 = float(o.get('qty', 0) or 0)
+                        remains = max(0.0, min(remains, _qty0)) if _qty0 > 0 else 0.0
+                        if new_status == old_status:
+                            continue
+                        # Atomic claim: only the worker that transitions the
+                        # order may refund it (no double-refund race).
+                        _claimed = orders_col.find_one_and_update(
+                            {"_id": o["_id"], "status": o.get('status')},
+                            {"$set": {"status": new_status, "remains": remains}},
+                            return_document=ReturnDocument.AFTER)
+                        if not _claimed:
+                            continue
+                        o = _claimed
                         
                         if new_status != old_status and new_status != 'error':
                             # ডাবল রিফান্ড ব্লক করা হলো
@@ -390,7 +404,7 @@ def auto_sync_orders_cron():
                             elif new_status == "partial" and old_status != "partial":
                                 qty = float(o.get('qty', 1))
                                 if remains > 0 and qty > 0:
-                                    refund_amount = (remains / qty) * o['cost']
+                                    refund_amount = min(float(o['cost']), (remains / qty) * float(o['cost']))
                                     refund_str = fmt_curr(refund_amount, curr)
                                     users_col.update_one({"_id": o['uid']}, {"$inc": {"balance": refund_amount, "spent": -refund_amount}})
                                     clear_cached_user(o['uid'])
@@ -422,15 +436,8 @@ def auto_redis_cleanup_cron():
             if cache_keys: 
                 redis_client.delete(*cache_keys)
             
-            # 2. Release Locks
-            lock_keys = redis_client.keys("*lock*")
-            if lock_keys: 
-                redis_client.delete(*lock_keys)
-            
-            # 3. Reset Spam
-            spam_keys = redis_client.keys("spam_*") + redis_client.keys("blocked_*")
-            if spam_keys: 
-                redis_client.delete(*spam_keys)
+            # Locks/spam keys expire by TTL. Deleting them here defeated
+            # sync locks (double-sync/double-refund) and anti-spam blocks.
                 
             logging.info("🧹 Auto Redis Cleanup Executed: Cache, Locks & Spam Cleared!")
             
@@ -646,6 +653,23 @@ def service_sync_status(sid='476'):
     return result
 
 
+def deposit_action_token(uid, tid, action):
+    """HMAC token for Telegram deposit approve/reject links.
+
+    Signed with the bot token (server-side secret) so only links the bot
+    itself generated for the admin can decide a deposit. Without this,
+    any user could approve their own manual deposit by guessing the URL.
+    """
+    msg = f"dep|{action}|{int(uid)}|{tid}".encode()
+    return hmac.new(str(BOT_TOKEN).encode(), msg, hashlib.sha256).hexdigest()[:40]
+
+
+def verify_deposit_action_token(uid, tid, action, token):
+    if not token:
+        return False
+    return hmac.compare_digest(str(token), deposit_action_token(uid, tid, action))
+
+
 def calculate_price(base_rate, user_spent, user_custom_discount=0.0, sid=None):
     s = get_settings()
     base = float(base_rate)
@@ -678,7 +702,7 @@ def calculate_price(base_rate, user_spent, user_custom_discount=0.0, sid=None):
             if _en and _now > _dt.fromisoformat(str(_en)): fs = 0.0
         except Exception: pass
     _, tier_discount = get_user_tier(user_spent)
-    total_disc = float(tier_discount) + fs + float(user_custom_discount)
+    total_disc = min(90.0, max(0.0, float(tier_discount) + fs + float(user_custom_discount)))
     
     rate_w_profit = base * (1 + (profit / 100))
     final_rate = rate_w_profit * (1 - (total_disc / 100))
@@ -794,7 +818,9 @@ def check_sub(chat_id):
         try:
             member = bot.get_chat_member(ch, chat_id)
             if member.status in ['left', 'kicked']: return False
-        except Exception: return False
+        except Exception as e:
+            logging.warning(f'check_sub error for {ch}: {e}')
+            continue  # API/channel error must not lock out every user
     return True
 
 # ==========================================

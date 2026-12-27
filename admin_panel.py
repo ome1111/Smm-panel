@@ -50,6 +50,9 @@ def _notify(uid, text):
 def record_deposit_request(uid, amt, method, trx):
     """Called by the bot when a manual deposit request is submitted."""
     try:
+        if deposits_col.find_one({'uid': int(uid), 'trx': str(trx)[:80],
+                                  'status': 'pending'}):
+            return  # duplicate pending request for same TrxID
         deposits_col.insert_one({
             'uid': int(uid), 'amt': float(amt), 'method': str(method)[:60],
             'trx': str(trx)[:80], 'status': 'pending', 'source': 'manual',

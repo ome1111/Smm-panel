@@ -16,7 +16,7 @@ from config import *
 import api
 from utils import (escape_md, get_settings, get_currency_rates, fmt_curr,
                    get_cached_user, clear_cached_user, check_spam, check_maintenance,
-                   get_cached_services, search_services, refresh_services_from_api, calculate_price, clean_service_name, strip_provider_brand,
+                   get_cached_services, search_services, refresh_services_from_api, deposit_action_token, calculate_price, clean_service_name, strip_provider_brand,
                    identify_platform, detect_platform_from_link, generate_progress_bar,
                    get_user_tier, main_menu, check_sub, create_cryptomus_payment,
                    create_coinpayments_payment, create_nowpayments_payment, create_payeer_payment, BASE_URL)
@@ -46,11 +46,13 @@ def safe_edit_message(text, chat_id, message_id, reply_markup=None, parse_mode="
 # ==========================================
 def is_button_locked(uid, call_id):
     lock_key = f"lock_btn_{uid}"
-    if redis_client.get(lock_key):
-        try: bot.answer_callback_query(call_id, "⏳ Please wait... processing.")
-        except Exception: pass
-        return True
-    redis_client.setex(lock_key, 2, "locked")
+    try:
+        if not redis_client.set(lock_key, "locked", nx=True, ex=2):
+            try: bot.answer_callback_query(call_id, "⏳ Please wait... processing.")
+            except Exception: pass
+            return True
+    except Exception:
+        return False  # Redis down: fail open, atomic DB guards still apply
     return False
 
 def get_user_session(uid):
@@ -240,7 +242,7 @@ def new_order_start(message):
     if not services: return bot.send_message(uid, "⏳ **API Syncing...** Try again in a few seconds.")
     
     hidden = get_settings().get("hidden_services", [])
-    platforms = sorted(list(set(identify_platform(str(s.get('category', 'Other'))) for s in services if str(s.get('service', '0')) not in hidden)))
+    platforms = sorted(list(set(identify_platform(str(s.get('category', 'Other'))) for s in services if str(s.get('service', '0')) not in {str(h) for h in hidden})))
     
     markup = types.InlineKeyboardMarkup(row_width=2)
     best_sids = get_settings().get("best_choice_sids", [])
@@ -294,7 +296,7 @@ def show_cats(call):
     services = get_cached_services()
     hidden = get_settings().get("hidden_services", [])
     
-    cats = sorted(list(set(str(s.get('category', 'Other')) for s in services if identify_platform(str(s.get('category', 'Other'))) == platform and str(s.get('service', '0')) not in hidden)))
+    cats = sorted(list(set(str(s.get('category', 'Other')) for s in services if identify_platform(str(s.get('category', 'Other'))) == platform and str(s.get('service', '0')) not in {str(h) for h in hidden})))
     
     start_idx, end_idx = page * 15, page * 15 + 15
     markup = types.InlineKeyboardMarkup(row_width=1)
@@ -332,7 +334,7 @@ def list_servs(call):
     user = get_cached_user(call.message.chat.id) or {}
     curr = user.get("currency", "BDT")
     
-    filtered = [s for s in services if str(s.get('category', 'Other')) == cat_name and str(s.get('service', '0')) not in hidden]
+    filtered = [s for s in services if str(s.get('category', 'Other')) == cat_name and str(s.get('service', '0')) not in {str(h) for h in hidden}]
     
     if filter_type == "price_asc":
         filtered.sort(key=lambda x: calculate_price(x.get('rate', 0.0), user.get('spent',0), __import__('features').effective_discount(user), sid=x.get('service')))
@@ -938,7 +940,17 @@ def universal_router(message):
     uid = message.chat.id
     text = message.text.strip() if message.text else message.caption.strip() if message.caption else "📸 [Media/Screenshot attached]"
     
-    if text.startswith('/'): return
+    if text.startswith('/'):
+        _cmd = text.split()[0].lower()
+        if _cmd in ('/cancel', '/help', '/balance'):
+            if _cmd == '/cancel':
+                clear_user_session(uid)
+                return bot.send_message(uid, "✅ Cancelled. Use the menu below.", reply_markup=main_menu())
+            if _cmd == '/balance':
+                _u = get_cached_user(uid) or {}
+                return bot.send_message(uid, f"💳 Balance: `{fmt_curr(_u.get('balance', 0), _u.get('currency', 'BDT'))}`", parse_mode="Markdown")
+            return bot.send_message(uid, "ℹ️ Use the menu buttons, or type a Service ID / keyword to search. /cancel stops the current step.", reply_markup=main_menu())
+        return
     
     if str(uid) == str(ADMIN_ID) and message.reply_to_message:
         reply_text = message.reply_to_message.text or message.reply_to_message.caption
@@ -1034,7 +1046,7 @@ def universal_router(message):
         if platform:
             services = get_cached_services()
             hidden = get_settings().get("hidden_services", [])
-            cats = sorted(list(set(str(s.get('category', 'Other')) for s in services if identify_platform(str(s.get('category', 'Other'))) == platform and str(s.get('service', '0')) not in hidden)))
+            cats = sorted(list(set(str(s.get('category', 'Other')) for s in services if identify_platform(str(s.get('category', 'Other'))) == platform and str(s.get('service', '0')) not in {str(h) for h in hidden})))
             if cats:
                 update_user_session(uid, {"temp_link": text})
                 markup = types.InlineKeyboardMarkup(row_width=1)
@@ -1082,6 +1094,8 @@ def universal_router(message):
             
             sid = parts[0]
             qty = int(parts[1])
+            if qty < 1:
+                return bot.send_message(uid, "❌ Quantity must be positive.")
             services = get_cached_services()
             s = next((x for x in services if str(x.get('service', '0')) == str(sid)), None)
             
@@ -1183,7 +1197,7 @@ def universal_router(message):
             admin_txt = f"🔔 **NEW DEPOSIT (MANUAL)**\n👤 User: `{uid}`\n🏦 Method: **{escape_md(session_data.get('temp_dep_method', 'Manual'))}**\n💰 Amt: **${round(float(amt), 2)}**\n🧾 TrxID: `{tid}`"
             markup = types.InlineKeyboardMarkup(row_width=2)
             app_url = BASE_URL.rstrip('/')
-            markup.add(types.InlineKeyboardButton("✅ APPROVE", url=f"{app_url}/approve_dep/{uid}/{amt}/{text}"), types.InlineKeyboardButton("❌ REJECT", url=f"{app_url}/reject_dep/{uid}/{text}"))
+            markup.add(types.InlineKeyboardButton("✅ APPROVE", url=f"{app_url}/approve_dep/{uid}/{amt}/{__import__('urllib.parse', fromlist=['quote']).quote(str(text), safe='')}?t={deposit_action_token(uid, text, 'approve')}"), types.InlineKeyboardButton("❌ REJECT", url=f"{app_url}/reject_dep/{uid}/{__import__('urllib.parse', fromlist=['quote']).quote(str(text), safe='')}?t={deposit_action_token(uid, text, 'reject')}"))
             try: bot.send_message(ADMIN_ID, admin_txt, reply_markup=markup, parse_mode="Markdown")
             except Exception: pass
             return
@@ -1191,6 +1205,8 @@ def universal_router(message):
     elif step == "awaiting_deposit_amt":
         try:
             amt = float(text)
+            if not math.isfinite(amt) or amt <= 0 or amt > 1000000:
+                return bot.send_message(uid, "⚠️ Enter a valid amount greater than 0.")
             curr_code = u.get("currency", "BDT")
             rates = get_currency_rates()
             amt_usd = amt / rates.get(curr_code, 1)
@@ -1292,6 +1308,8 @@ def universal_router(message):
     elif step == "awaiting_drip_runs":
         try:
             runs = int(text)
+            if runs < 1 or runs > 1000:
+                return bot.send_message(uid, "⚠️ Runs must be between 1 and 1000.")
             update_user_session(uid, {"step": "awaiting_drip_interval", "temp_runs": runs})
             bot.send_message(uid, "⏱️ **Drip Interval:**\nTime delay between runs (in minutes, e.g. 15):", parse_mode="Markdown")
         except ValueError: bot.send_message(uid, "⚠️ Enter numbers only.")
@@ -1299,6 +1317,8 @@ def universal_router(message):
     elif step == "awaiting_drip_interval":
         try:
             interval = int(text)
+            if interval < 1 or interval > 10080:
+                return bot.send_message(uid, "⚠️ Interval must be 1-10080 minutes.")
             sid = session_data.get("temp_sid")
             qty = session_data.get("temp_qty")
             runs = session_data.get("temp_runs")
@@ -1325,16 +1345,28 @@ def universal_router(message):
         bot.send_message(uid, "📸 **How many future posts?** (e.g. 10):", parse_mode="Markdown")
 
     elif step == "awaiting_sub_posts":
-        update_user_session(uid, {"step": "awaiting_sub_qty", "temp_posts": int(text)})
+        try:
+            _posts = int(text)
+            if _posts < 1 or _posts > 1000: raise ValueError
+        except ValueError:
+            return bot.send_message(uid, "⚠️ Posts must be a number between 1 and 1000.")
+        update_user_session(uid, {"step": "awaiting_sub_qty", "temp_posts": _posts})
         bot.send_message(uid, "🔢 **Quantity per post?** (e.g. 500):", parse_mode="Markdown")
 
     elif step == "awaiting_sub_qty":
-        update_user_session(uid, {"step": "awaiting_sub_delay", "temp_qty": int(text)})
+        try:
+            _qty = int(text)
+            if _qty < 1: raise ValueError
+        except ValueError:
+            return bot.send_message(uid, "⚠️ Quantity must be a positive number.")
+        update_user_session(uid, {"step": "awaiting_sub_delay", "temp_qty": _qty})
         bot.send_message(uid, "⏱️ **Delay (minutes) before delivery starts?** (e.g. 15):", parse_mode="Markdown")
 
     elif step == "awaiting_sub_delay":
         try:
             delay = int(text)
+            if delay < 0 or delay > 10080:
+                return bot.send_message(uid, "⚠️ Delay must be 0-10080 minutes.")
             sid = session_data.get("temp_sid")
             posts = session_data.get("temp_posts")
             qty = session_data.get("temp_qty")
@@ -1449,6 +1481,9 @@ def final_ord(call):
         if not drafts: return bot.send_message(uid, "❌ Session expired. Please try again.")
         
         total_cost = session_data.get('total_bulk_cost', 0)
+        if not total_cost or float(total_cost) <= 0:
+            clear_user_session(uid)
+            return bot.send_message(uid, "❌ Invalid order cost. Please start again.")
         if u.get('balance', 0) < total_cost:
             return bot.send_message(uid, "❌ Insufficient balance for this bulk order!")
             
@@ -1467,6 +1502,9 @@ def final_ord(call):
         if not draft: return bot.send_message(uid, "❌ Session expired. Please try again.")
         
         cost = draft.get('cost', 0)
+        if not cost or float(cost) <= 0:
+            clear_user_session(uid)
+            return bot.send_message(uid, "❌ Invalid order cost. Please start again.")
         if u.get('balance', 0) < cost:
             return bot.send_message(uid, "❌ Insufficient balance for this order!")
             

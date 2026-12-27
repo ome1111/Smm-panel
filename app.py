@@ -29,6 +29,8 @@ import features
 import admin
 import main_router
 import admin_panel
+import api
+from pymongo import ReturnDocument
 
 app = Flask(__name__)
 # 🔥 FIX: Aligned SECRET_KEY with config.py to prevent session decoding mismatches
@@ -39,7 +41,13 @@ features.register_routes(app)
 admin_panel.register_admin_panel(app)
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-# app.config['SESSION_COOKIE_SECURE'] = True  # (Render-এ HTTPS থাকলে এটি Enable করতে পারেন)
+app.config['SESSION_COOKIE_SECURE'] = True  # Render serves HTTPS
+app.config['PERMANENT_SESSION_LIFETIME'] = 60 * 60 * 12
+try:
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+except Exception:
+    pass
 
 # ==========================================
 # 🚀 RENDER HEALTH CHECK (PORT TIMEOUT FIX)
@@ -100,7 +108,7 @@ def manual_set_webhook():
         return 'Unauthorized', 401
     bot.remove_webhook()
     time.sleep(1)
-    RENDER_URL = os.environ.get('RENDER_EXTERNAL_URL', 'https://smm-panel-g8ab.onrender.com')
+    RENDER_URL = os.environ.get('RENDER_EXTERNAL_URL', 'https://smmpanel-m7ud.onrender.com')
     success = bot.set_webhook(url=f"{RENDER_URL.rstrip('/')}/{BOT_TOKEN}")
     if success:
         return "<h1>✅ Webhook Connected Successfully!</h1><p>Your Bot is now LIVE and running fast with Redis Cache & Async Workers!</p>"
@@ -284,9 +292,13 @@ def login():
         if redis_client.get(lock_key):
             return render_template('login.html', error="Too many failed attempts! Try again in 5 minutes.")
             
-        if request.form.get('password') == ADMIN_PASSWORD:
+        if ADMIN_PASSWORD and hmac.compare_digest(str(request.form.get('password') or ''), str(ADMIN_PASSWORD)):
             redis_client.delete(f"login_fails_{ip}")
-            if features.ADMIN_2FA and features.send_admin_otp():
+            session.clear()
+            session.permanent = True
+            if features.ADMIN_2FA:
+                if not features.send_admin_otp():
+                    return render_template('login.html', error="Could not send Telegram code. Try again.")
                 session['admin_pending'] = True
                 return redirect(url_for('login_otp'))
             session['admin'] = True
@@ -305,7 +317,7 @@ def login():
 
 @app.route('/logout')
 def logout():
-    session.pop('admin', None)
+    session.clear()
     return redirect(url_for('login'))
 
 @app.route('/export_csv')
@@ -613,40 +625,36 @@ def reset_monthly():
     users_col.update_many({}, {"$set": {"spent": 0.0, "ref_earnings": 0.0}})
     return redirect(url_for('index'))
 
+def _deposit_link_authorised(uid, tid, action):
+    """Admin session OR the HMAC token the bot put in the Telegram link."""
+    if session.get('admin'):
+        return True
+    return utils.verify_deposit_action_token(
+        uid, tid, action, request.args.get('t', ''))
+
+
 @app.route('/approve_dep/<int:uid>/<amt>/<tid>')
 def approve_dep(uid, amt, tid):
-    # New manual deposits have a pending record: decide it exactly once
-    # (amount comes from the record, not the URL) and stop here.
+    # Amount always comes from the pending deposit record, never the URL,
+    # and the link must be admin-session or bot-signed. (Previously any
+    # user could approve their own deposit by opening this URL.)
+    if not _deposit_link_authorised(uid, tid, 'approve'):
+        return "⛔ Unauthorized. Open this link from the admin Telegram message or log in to the panel.", 403
     if admin_panel.decide_deposit_by_trx(uid, tid, 'approve'):
         admin_panel.audit('deposit_approve_telegram', f'uid={uid} trx={tid}', request.remote_addr)
         return "✅ Deposit Approved and user notified. You can close this window."
-    if 'admin' not in session:
-        return "⚠️ This deposit was already decided or needs admin panel login.", 403
-    users_col.update_one({"_id": uid}, {"$inc": {"balance": float(amt)}})
-    utils.clear_cached_user(uid)
-    u = users_col.find_one({"_id": uid})
-    if u and u.get("ref_by"):
-        s = config_col.find_one({"_id": "settings"}) or {}
-        comm = float(amt) * (s.get("dep_commission", 5.0) / 100)
-        if comm > 0:
-            users_col.update_one({"_id": u["ref_by"]}, {"$inc": {"balance": comm, "ref_earnings": comm}})
-            utils.clear_cached_user(u["ref_by"])
-            try: bot.send_message(u["ref_by"], f"💸 **COMMISSION EARNED!**\nYour referral made a deposit. You earned `${comm:.3f}`!", parse_mode="Markdown")
-            except Exception: pass
-    try: bot.send_message(uid, f"✅ **DEPOSIT APPROVED!**\nAmount: `${float(amt):.2f}` added to your wallet.\nTrxID: `{tid}`", parse_mode="Markdown")
-    except Exception: pass
-    return "✅ Deposit Approved and user notified. You can close this window."
+    return "⚠️ No pending deposit found for this TrxID (already decided?). Decide it from the admin panel.", 404
+
 
 @app.route('/reject_dep/<int:uid>/<tid>')
 def reject_dep(uid, tid):
+    if not _deposit_link_authorised(uid, tid, 'reject'):
+        return "⛔ Unauthorized. Open this link from the admin Telegram message or log in to the panel.", 403
     if admin_panel.decide_deposit_by_trx(uid, tid, 'reject'):
         admin_panel.audit('deposit_reject_telegram', f'uid={uid} trx={tid}', request.remote_addr)
         return "❌ Deposit Rejected. User notified."
-    if 'admin' not in session:
-        return "⚠️ This deposit was already decided or needs admin panel login.", 403
-    try: bot.send_message(uid, f"❌ **DEPOSIT REJECTED!**\nYour TrxID `{tid}` was invalid. Contact Admin.", parse_mode="Markdown")
-    except Exception: pass
-    return "❌ Deposit Rejected. User notified."
+    return "⚠️ No pending deposit found for this TrxID (already decided?).", 404
+
 
 @app.route('/send_broadcast', methods=['POST'])
 def send_bc():
@@ -790,9 +798,9 @@ def add_transaction():
     # 🔥 FIX: Crash protection added by checking if request.json is actually present
     secret = request.args.get('secret') or (request.json.get('secret') if request.is_json and request.json else None)
     
-    auto_pay_secret = os.environ.get('AUTO_PAY_SECRET', 'NEXUS_AUTO_PASS_123')
+    auto_pay_secret = os.environ.get('AUTO_PAY_SECRET', '')
     
-    if secret != auto_pay_secret:
+    if not auto_pay_secret or not secret or not hmac.compare_digest(str(secret), str(auto_pay_secret)):
         return jsonify({"status": "error", "msg": "Wrong Secret Key!"}), 403
 
     sms_text = request.args.get('sms') or (request.json.get('sms') if request.is_json and request.json else "")
@@ -840,66 +848,79 @@ def add_transaction():
 # ==========================================
 @app.route('/smm_webhook', methods=['POST', 'GET'])
 def smm_webhook():
+    """Order status webhook. The caller's claimed status is NEVER trusted:
+    the real status/remains are fetched from the provider API, so a forged
+    POST cannot cancel/refund an order. Transitions are atomic and a
+    terminal order can never be refunded twice."""
     try:
         data = request.json if request.is_json else request.form
-        if not data: return "No Data", 400
-        
+        if not data:
+            return "No Data", 400
         order_id = data.get('order') or data.get('id')
-        status = data.get('status')
-        remains = float(data.get('remains', 0) or 0)
-        
-        if order_id and status:
-            new_status = str(status).lower()
-            o = orders_col.find_one({"oid": int(order_id)})
-            
-            if o and o.get('status') != new_status and not o.get('is_shadow'):
-                old_status = str(o.get('status', 'pending')).lower()
-                
-                # 🔥 FIX: Double Refund Protection
-                if old_status in ['canceled', 'refunded', 'fail'] and new_status in ['canceled', 'refunded', 'fail']:
-                    return "OK", 200 
-                
-                orders_col.update_one({"_id": o["_id"]}, {"$set": {"status": new_status, "remains": remains}})
-                
-                st_emoji = "⏳"
-                if new_status == "completed": st_emoji = "✅"
-                elif new_status in ["canceled", "refunded", "fail"]: st_emoji = "❌"
-                elif new_status in ["in progress", "processing"]: st_emoji = "🔄"
-                elif new_status == "partial": st_emoji = "⚠️"
-                
-                try:
-                    msg = f"🔔 **ORDER UPDATE!**\n━━━━━━━━━━━━━━━━━━━━\n🆔 Order ID: `{o['oid']}`\n🔗 Link: {str(o.get('link', 'N/A'))[:25]}...\n📦 Status: {st_emoji} **{new_status.upper()}**"
-                    bot.send_message(o['uid'], msg, parse_mode="Markdown")
-                except Exception: pass
-                
-                u = utils.get_cached_user(o['uid'])
-                curr = u.get("currency", "BDT") if u else "BDT"
-                
-                # 🔥 FIX: Full Refund Logic
-                if new_status in ['canceled', 'refunded', 'fail'] and old_status not in ['canceled', 'refunded', 'fail', 'partial']:
-                    cost_str = utils.fmt_curr(o['cost'], curr)
-                    users_col.update_one({"_id": o['uid']}, {"$inc": {"balance": o['cost'], "spent": -o['cost']}})
-                    utils.clear_cached_user(o['uid'])
-                    try: bot.send_message(o['uid'], f"💰 **ORDER CANCELLED!**\nOrder `{o['oid']}` failed or canceled. `{cost_str}` has been added back to your balance.", parse_mode="Markdown")
-                    except Exception: pass
-                
-                # 🔥 FIX: Partial Refund Logic
-                elif new_status == "partial" and old_status != "partial":
-                    qty = float(o.get('qty', 1))
-                    if remains > 0 and qty > 0:
-                        refund_amount = (remains / qty) * o['cost']
-                        refund_str = utils.fmt_curr(refund_amount, curr)
-                        users_col.update_one({"_id": o['uid']}, {"$inc": {"balance": refund_amount, "spent": -refund_amount}})
-                        utils.clear_cached_user(o['uid'])
-                        try: bot.send_message(o['uid'], f"⚠️ **PARTIAL REFUND!**\nOrder `{o['oid']}` was partially completed. `{refund_str}` has been refunded for the remaining {int(remains)} quantity.", parse_mode="Markdown")
-                        except Exception: pass
-                    
+        if not order_id:
+            return "OK", 200
+        try:
+            oid_val = int(order_id)
+        except Exception:
+            oid_val = order_id
+        o = orders_col.find_one({"oid": oid_val})
+        if not o or o.get('is_shadow'):
+            return "OK", 200
+        # Verify with provider; ignore caller-supplied status/remains.
+        res = api.check_order_status(oid_val)
+        if not isinstance(res, dict) or not res.get('status'):
+            return "OK", 200
+        new_status = str(res['status']).lower()
+        try:
+            remains = float(res.get('remains', 0) or 0)
+        except Exception:
+            remains = 0.0
+        qty = float(o.get('qty', 0) or 0)
+        remains = max(0.0, min(remains, qty)) if qty > 0 else 0.0
+        old_status = str(o.get('status', 'pending')).lower()
+        if old_status == new_status:
+            return "OK", 200
+        if old_status in ('canceled', 'refunded', 'fail', 'completed', 'partial'):
+            return "OK", 200  # terminal: never resurrect / re-refund
+        # Atomic transition guarded on the status we read.
+        o2 = orders_col.find_one_and_update(
+            {"_id": o["_id"], "status": o.get('status')},
+            {"$set": {"status": new_status, "remains": remains}},
+            return_document=ReturnDocument.AFTER)
+        if not o2:
+            return "OK", 200
+        o = o2
+        st_emoji = {"completed": "✅", "canceled": "❌", "refunded": "❌",
+                    "fail": "❌", "partial": "⚠️"}.get(new_status, "🔄")
+        try:
+            msg = f"🔔 **ORDER UPDATE!**\n━━━━━━━━━━━━━━━━━━━━\n🆔 Order ID: `{o['oid']}`\n🔗 Link: {str(o.get('link', 'N/A'))[:25]}...\n📦 Status: {st_emoji} **{new_status.upper()}**"
+            bot.send_message(o['uid'], msg, parse_mode="Markdown")
+        except Exception:
+            pass
+        u = utils.get_cached_user(o['uid'])
+        curr = u.get("currency", "BDT") if u else "BDT"
+        cost = float(o.get('cost', 0) or 0)
+        if new_status in ('canceled', 'refunded', 'fail') and cost > 0:
+            users_col.update_one({"_id": o['uid']},
+                                 {"$inc": {"balance": cost, "spent": -cost}})
+            utils.clear_cached_user(o['uid'])
+            try:
+                bot.send_message(o['uid'], f"💰 **ORDER CANCELLED!**\nOrder `{o['oid']}` failed or canceled. `{utils.fmt_curr(cost, curr)}` has been added back to your balance.", parse_mode="Markdown")
+            except Exception:
+                pass
+        elif new_status == "partial" and remains > 0 and qty > 0 and cost > 0:
+            refund_amount = min(cost, (remains / qty) * cost)
+            users_col.update_one({"_id": o['uid']},
+                                 {"$inc": {"balance": refund_amount, "spent": -refund_amount}})
+            utils.clear_cached_user(o['uid'])
+            try:
+                bot.send_message(o['uid'], f"⚠️ **PARTIAL REFUND!**\nOrder `{o['oid']}` was partially completed. `{utils.fmt_curr(refund_amount, curr)}` refunded for {int(remains)} remaining quantity.", parse_mode="Markdown")
+            except Exception:
+                pass
         return "OK", 200
     except Exception as e:
         logging.error(f"SMM Webhook Error: {e}")
-        logs_col.insert_one({"error": str(traceback.format_exc()), "source": "SMM Webhook", "date": datetime.now()})
         return "Error", 500
-
 
 
 # ==========================================

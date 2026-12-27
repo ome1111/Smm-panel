@@ -70,11 +70,19 @@ class _FakeRedis:
         return k in self._d
     def get(self, k):
         with self._lock: return self._d.get(k) if self._alive(k) else None
-    def set(self, k, v, ex=None):
+    def set(self, k, v, ex=None, nx=False):
         with self._lock:
+            if nx and self._alive(k):
+                return None
             self._d[k] = str(v)
             if ex: self._exp[k] = self._t.time() + ex
+            else: self._exp.pop(k, None)
         return True
+    def keys(self, pattern='*'):
+        import fnmatch
+        with self._lock:
+            return [k for k in list(self._d)
+                    if self._alive(k) and fnmatch.fnmatch(k, pattern)]
     def setex(self, k, seconds, v): return self.set(k, v, ex=seconds)
     def delete(self, *ks):
         n = 0

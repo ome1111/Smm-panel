@@ -63,7 +63,7 @@ def place_order(service, link=None, quantity=None, username=None, min=None, max=
             s = get_api_settings()
             ext_apis = s.get("external_apis", [])
             
-            if ext_idx < len(ext_apis):
+            if 0 <= ext_idx < len(ext_apis):
                 ext_panel = ext_apis[ext_idx]
                 url = ext_panel.get("url")
                 key = ext_panel.get("key")
@@ -81,6 +81,7 @@ def place_order(service, link=None, quantity=None, username=None, min=None, max=
                 
                 r = session.post(url, data=payload, timeout=10)
                 return r.json()
+            return {"error": "External panel not configured"}
         except Exception as e:
             logging.error(f"Ext API Order Error: {e}")
             return {"error": "External API Timeout"}
@@ -132,7 +133,7 @@ def check_order_status(order_id):
             s = get_api_settings()
             ext_apis = s.get("external_apis", [])
             
-            if ext_idx < len(ext_apis):
+            if 0 <= ext_idx < len(ext_apis):
                 ext_panel = ext_apis[ext_idx]
                 url = ext_panel.get("url")
                 key = ext_panel.get("key")
@@ -140,6 +141,7 @@ def check_order_status(order_id):
                 payload = {'key': key, 'action': 'status', 'order': order_id}
                 r = session.post(url, data=payload, timeout=10)
                 return r.json()
+            return {"error": "External panel not configured"}
 
         payload = {'key': API_KEY, 'action': 'status', 'order': order_id}
         r = session.post(API_URL, data=payload, timeout=10)
@@ -160,7 +162,7 @@ def send_refill(order_id):
             s = get_api_settings()
             ext_apis = s.get("external_apis", [])
             
-            if ext_idx < len(ext_apis):
+            if 0 <= ext_idx < len(ext_apis):
                 ext_panel = ext_apis[ext_idx]
                 url = ext_panel.get("url")
                 key = ext_panel.get("key")
@@ -168,6 +170,7 @@ def send_refill(order_id):
                 payload = {'key': key, 'action': 'refill', 'order': order_id}
                 r = session.post(url, data=payload, timeout=10)
                 return r.json()
+            return {"error": "External panel not configured"}
 
         payload = {'key': API_KEY, 'action': 'refill', 'order': order_id}
         r = session.post(API_URL, data=payload, timeout=10)
@@ -177,6 +180,8 @@ def send_refill(order_id):
 
 def get_provider_balance(url=None, key=None):
     """Provider balance in USD, or None if not configured / unreachable."""
+    if url and not key:
+        return None  # never send the main API key to another panel's URL
     url = url or API_URL
     key = key or API_KEY
     if not url or not key or key == 'YOUR_API_KEY':
@@ -201,12 +206,13 @@ def cancel_order(order_id):
             parts = sid.split("_")
             ext_idx = int(parts[1])
             ext_apis = get_api_settings().get("external_apis", [])
-            if ext_idx < len(ext_apis):
+            if 0 <= ext_idx < len(ext_apis):
                 ext = ext_apis[ext_idx]
                 r = session.post(ext.get("url"),
                                  data={'key': ext.get("key"), 'action': 'cancel',
                                        'order': order_id}, timeout=10)
                 return r.json()
+            return {"error": "External panel not configured"}
         r = session.post(API_URL, data={'key': API_KEY, 'action': 'cancel',
                                         'order': order_id}, timeout=10)
         return r.json()
